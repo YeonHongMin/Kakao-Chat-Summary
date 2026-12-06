@@ -518,6 +518,35 @@ class SummaryProgressDialog(QDialog):
         self.cancel_btn.clicked.connect(self.accept)
 
 
+class ElidedLabel(QLabel):
+    """창 폭에 맞춰 긴 텍스트를 말줄임(...) 처리하여 우측 위젯 가림을 방지하는 QLabel."""
+
+    def __init__(self, text: str = "", parent=None):
+        super().__init__(parent)
+        from PySide6.QtWidgets import QSizePolicy
+        self._full_text = ""
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Preferred)
+        self.setMinimumWidth(60)
+        self.setText(text)
+
+    def setText(self, text: str):
+        self._full_text = text or ""
+        self.setToolTip(self._full_text)
+        self._update_elided()
+
+    def fullText(self) -> str:
+        return self._full_text
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._update_elided()
+
+    def _update_elided(self):
+        avail = max(20, self.width() - 6)
+        elided = self.fontMetrics().elidedText(self._full_text, Qt.ElideRight, avail)
+        super().setText(elided)
+
+
 class SummaryProgressWidget(QWidget):
     """상태바 내장 요약 프로그레스 위젯 (비모달)."""
     cancel_requested = Signal()
@@ -528,25 +557,29 @@ class SummaryProgressWidget(QWidget):
         super().__init__(parent)
         self.room_name = room_name
         layout = QHBoxLayout(self)
-        layout.setContentsMargins(4, 2, 4, 2)
-        layout.setSpacing(6)
+        layout.setContentsMargins(8, 2, 8, 2)
+        layout.setSpacing(8)
 
         self.icon_label = QLabel(icon)
-        self.icon_label.setStyleSheet("font-size: 14px;")
+        self.icon_label.setStyleSheet("font-size: 14px; background: transparent;")
+        self.icon_label.setFixedWidth(20)
         layout.addWidget(self.icon_label)
 
-        self.message_label = QLabel(
-            initial_message or f"[{room_name}] {llm_name} 요약 중..."
+        default_msg = (
+            initial_message
+            if initial_message is not None
+            else (f"[{room_name}] {llm_name} 요약 중..." if room_name else f"{llm_name} 요약 중...")
         )
-        self.message_label.setStyleSheet("font-size: 12px; color: #191919;")
-        layout.addWidget(self.message_label)
+        self.message_label = ElidedLabel(default_msg)
+        self.message_label.setStyleSheet("font-size: 12px; color: #191919; background: transparent;")
+        layout.addWidget(self.message_label, 1)
 
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, 100)
         self.progress_bar.setValue(0)
         self.progress_bar.setTextVisible(True)
         self.progress_bar.setFixedWidth(120)
-        self.progress_bar.setFixedHeight(16)
+        self.progress_bar.setFixedHeight(18)
         self.progress_bar.setObjectName("summaryProgressBar")
         layout.addWidget(self.progress_bar)
 
@@ -563,7 +596,8 @@ class SummaryProgressWidget(QWidget):
     def _on_cancel(self):
         """취소 버튼 클릭."""
         self.cancel_btn.setEnabled(False)
-        self.message_label.setText(f"[{self.room_name}] 취소 요청됨...")
+        prefix = f"[{self.room_name}] " if self.room_name else ""
+        self.message_label.setText(f"{prefix}취소 요청됨...")
         self.cancel_requested.emit()
 
     @Slot(int, str)
@@ -885,7 +919,21 @@ class ParallelAllRoomsDetailWorker(QThread):
     progress = Signal(int, str)
     finished = Signal(bool, str)
 
-    def __init__(self, rooms: list, llm_providers: list, max_lanes: int = 3):
+    _SHORT_LLM_NAMES = {
+        "commandcode": "CmdCode",
+        "minimax": "MiniMax",
+        "deepseek": "DeepSeek",
+        "glm": "GLM",
+        "chatgpt": "GPT",
+        "perplexity": "Pplx",
+        "grok": "Grok",
+        "qwen-or": "OR",
+        "qwen-kilo": "Kilo",
+        "mimo": "MiMo",
+        "ollama": "Ollama",
+    }
+
+    def __init__(self, rooms: list, llm_providers: list, max_lanes: int = 4):
         """
         Args:
             rooms: [(room_id, room_name), ...] 리스트 (정렬된 순서)
@@ -899,7 +947,8 @@ class ParallelAllRoomsDetailWorker(QThread):
         self.storage = get_storage()
         self._cancel_event = threading.Event()
         self._status_lock = threading.Lock()
-        self._lane_status: dict = {}   # {lane_key: "방명 MM-DD(모델)"}
+        self._lane_status: dict = {}   # {lane_key: "방명 MM-DD"}
+        self._single_model_badge: str = ""
         self._done_dates = 0
         self._total_dates = 0
 
@@ -907,15 +956,16 @@ class ParallelAllRoomsDetailWorker(QThread):
         self._cancel_event.set()
 
     def _emit_progress(self):
-        """레인 현황 + 전체 진행률을 상태바 메시지로 전달."""
+        """레인 현황 + 전체 진행률을 간결하게 구성하여 상태바 가림 없이 전달."""
         with self._status_lock:
             lanes = [s for s in self._lane_status.values() if s]
             done = self._done_dates
         pct = min(int(done * 100 / max(1, self._total_dates)), 99)
         lane_msg = " · ".join(lanes) if lanes else "대기 중"
+        model_tag = f"({self._single_model_badge})" if self._single_model_badge else ""
         self.progress.emit(
             pct,
-            f"⏳ {len(lanes)}레인 | {lane_msg} — {done}/{self._total_dates}일"
+            f"{len(lanes)}레인{model_tag} [{done}/{self._total_dates}일] | {lane_msg}"
         )
 
     def _process_room(self, room_task: tuple) -> tuple:
@@ -924,7 +974,7 @@ class ParallelAllRoomsDetailWorker(QThread):
         Returns:
             (room_id, room_name, provider_key, success, fail, cancelled)
         """
-        room_id, room_name, dates_needing, provider_key, semaphore, llm_display = room_task
+        room_id, room_name, dates_needing, provider_key, semaphore, llm_display, short_badge = room_task
         lane_key = threading.get_ident()
         success = 0
         fail = 0
@@ -937,7 +987,10 @@ class ParallelAllRoomsDetailWorker(QThread):
                     return (room_id, room_name, provider_key, success, fail, True)
 
                 with self._status_lock:
-                    self._lane_status[lane_key] = f"{room_name} {date_str[5:]}({llm_display})"
+                    if self._single_model_badge:
+                        self._lane_status[lane_key] = f"{room_name} {date_str[5:]}"
+                    else:
+                        self._lane_status[lane_key] = f"{room_name} {date_str[5:]}({short_badge})"
                 self._emit_progress()
 
                 messages = self.storage.load_daily_original(room_name, date_str)
@@ -1022,14 +1075,20 @@ class ParallelAllRoomsDetailWorker(QThread):
                 p: threading.Semaphore(max(1, LLM_PROVIDERS[p].max_concurrency))
                 for p in valid_providers
             }
+            if len(valid_providers) == 1:
+                p0 = valid_providers[0]
+                self._single_model_badge = self._SHORT_LLM_NAMES.get(p0, LLM_PROVIDERS[p0].name)
+            else:
+                self._single_model_badge = ""
 
             room_tasks = []
             for idx, (room_id, room_name, dates_needing) in enumerate(room_tasks_raw):
                 provider_key = valid_providers[idx % len(valid_providers)]
                 llm_info = LLM_PROVIDERS[provider_key]
+                short_badge = self._SHORT_LLM_NAMES.get(provider_key, llm_info.name)
                 room_tasks.append((
                     room_id, room_name, dates_needing,
-                    provider_key, semaphores[provider_key], llm_info.name,
+                    provider_key, semaphores[provider_key], llm_info.name, short_badge,
                 ))
 
             self._emit_progress()
@@ -2764,28 +2823,25 @@ class MainWindow(QMainWindow):
     def _setup_statusbar(self):
         """상태바 구성."""
         self.statusbar = QStatusBar()
-        self.statusbar.setFixedHeight(32)
+        self.statusbar.setMinimumHeight(36)
+        self.statusbar.setSizeGripEnabled(False)
         self.setStatusBar(self.statusbar)
 
         # 상태바 레이아웃
         statusbar_layout = QHBoxLayout()
-        statusbar_layout.setContentsMargins(5, 2, 5, 2)
+        statusbar_layout.setContentsMargins(6, 2, 10, 2)
         statusbar_layout.setSpacing(10)
 
-        # 작업 상태 (왼쪽)
-        self.task_status = QLabel("✅ 준비")
-        self.task_status.setStyleSheet("font-size: 12px; padding: 0 10px;")
-        self.task_status.setMinimumWidth(100)
-        statusbar_layout.addWidget(self.task_status)
-
-        # 스트레치 (중앙)
-        statusbar_layout.addStretch()
+        # 작업 상태 (왼쪽, 긴 문구 자동 말줄임)
+        self.task_status = ElidedLabel("✅ 준비")
+        self.task_status.setStyleSheet("font-size: 12px; padding: 0 6px;")
+        statusbar_layout.addWidget(self.task_status, 1)
 
         # 마지막 작업 시간
         self.last_sync_label = QLabel("")
         self.last_sync_label.setStyleSheet("color: #666; font-size: 11px;")
         self.last_sync_label.setMinimumWidth(80)
-        self.last_sync_label.setAlignment(Qt.AlignRight)
+        self.last_sync_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         statusbar_layout.addWidget(self.last_sync_label)
 
         # 상태바에 컨테이너 위젯 추가
@@ -3803,14 +3859,14 @@ class MainWindow(QMainWindow):
 
         lane_spin = QSpinBox()
         lane_spin.setRange(1, 4)
-        lane_spin.setValue(3)
+        lane_spin.setValue(4)
         lane_spin.setToolTip(
             "동시에 처리할 채팅방 수 (레인).\n"
-            "1 = 기존 순차 처리와 동일. 같은 모델은 동시 2건까지만 호출됩니다."
+            "1 = 기존 순차 처리와 동일. 같은 모델은 동시 4건까지 호출됩니다."
         )
         form.addRow("동시 실행 레인:", lane_spin)
 
-        hint_label = QLabel("ℹ️ 레인 2개 이상이면 병렬 처리됩니다. 같은 제공자는 동시 2건 상한.")
+        hint_label = QLabel("ℹ️ 레인 2개 이상이면 병렬 처리됩니다. 같은 제공자는 동시 4건 상한.")
         hint_label.setStyleSheet("color: #888888; font-size: 11px;")
         form.addRow("", hint_label)
 
@@ -3858,7 +3914,10 @@ class MainWindow(QMainWindow):
         self.generate_btn.setEnabled(False)
 
         self._show_status_progress(
-            room_name="전체 채팅방 상세 분석", llm_name=llm_display_name, icon="🤖"
+            room_name="",
+            llm_name=llm_display_name,
+            initial_message=f"전체 채팅방 상세 분석 준비 중... ({max_lanes}레인)",
+            icon="🤖",
         )
 
         self._update_status(f"🔍 전체 채팅방 상세 분석 중... ({max_lanes}레인)", "working")
@@ -4034,8 +4093,7 @@ class MainWindow(QMainWindow):
             icon=icon, initial_message=initial_message,
             cancel_tooltip=cancel_tooltip, show_cancel=show_cancel,
         )
-        widget.setMinimumHeight(28)
-        widget.setMaximumHeight(28)
+        widget.setMinimumHeight(30)
         if hasattr(self, "_statusbar_container"):
             self.statusbar.removeWidget(self._statusbar_container)
         self.statusbar.addWidget(widget, 1)
@@ -4607,13 +4665,12 @@ class MainWindow(QMainWindow):
 
     @staticmethod
     def _sanitize_detail_html_for_qt(detail_html: str) -> str:
-        """QTextBrowser is stricter than browsers; repair a few common malformed closing tags."""
+        """QTextBrowser 렌더링 전 깨진 헤딩 닫힘 태그(</h>, </hp>, 미닫힘 <h1~6> 등)를 보정한다."""
         if not detail_html:
             return detail_html
 
-        fixed_html = re.sub(r'</h([1-6])p>', r'</h\1>', detail_html, flags=re.IGNORECASE)
-        fixed_html = fixed_html.replace("</hp>", "</h2>")
-        return fixed_html
+        from detail_prompt import sanitize_heading_tags
+        return sanitize_heading_tags(detail_html)
 
     def _on_generate_detail_with_options(self):
         """상세 분석 생성 (옵션 다이얼로그 포함, 메뉴 Ctrl+G용)."""
@@ -4669,7 +4726,7 @@ class MainWindow(QMainWindow):
         llm_flags = {
             "glm": "🇨🇳", "chatgpt": "🇺🇸", "minimax": "🇨🇳", "deepseek": "🇨🇳",
             "perplexity": "🇺🇸", "grok": "🇺🇸", "qwen-or": "🇨🇳", "qwen-kilo": "🇨🇳",
-            "mimo": "🇨🇳", "ollama": "🖥️",
+            "commandcode": "🌐", "mimo": "🇨🇳", "ollama": "🖥️",
         }
         default_key = config.DEFAULT_PROVIDER
         preferred = (
@@ -5575,7 +5632,7 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self, "카카오톡 대화 분석기",
             """<h3>🗨️ 카카오톡 대화 분석기</h3>
-            <p>버전 2.9.23</p>
+            <p>버전 2.9.25</p>
             <p>카카오톡 대화를 분석하고 AI로 상세 분석하는 도구입니다.</p>
             <p>제작자: 민연홍<br>
             <a href="https://github.com/YeonHongMin/kakao-chat-summary">https://github.com/YeonHongMin/kakao-chat-summary</a></p>

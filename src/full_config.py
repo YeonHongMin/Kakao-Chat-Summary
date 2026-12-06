@@ -46,8 +46,8 @@ class LLMProvider:
     # API별 출력 한도 JSON 필드 (잘못된 필드 → 서버 기본값으로 잘림 방지)
     max_tokens_api_field: str = "max_tokens"
     thinking_disabled: bool = False  # thinking 기본 ON API용
-    # 병렬 상세 분석 시 동일 제공자 동시 호출 상한 (rate limit 429 방지, v2.9.16)
-    max_concurrency: int = 2
+    # 병렬 상세 분석 시 동일 제공자 동시 호출 상한 (v2.9.25: 2 -> 4 상향)
+    max_concurrency: int = 4
 
 
 # 한글 대화 기준 토큰→문자 근사 (Z.AI 문서: 1 token ≈ 1.5 한글자)
@@ -84,13 +84,14 @@ def _resolve_mimo_api_url() -> str:
 
 _ZAI_MAX_TOKENS = int(os.getenv("ZAI_MAX_TOKENS", "32768"))
 _OPENAI_MAX_TOKENS = int(os.getenv("OPENAI_MAX_TOKENS", "16384"))
-_MINIMAX_MAX_TOKENS = int(os.getenv("MINIMAX_MAX_TOKENS", "32768"))
+_MINIMAX_MAX_TOKENS = int(os.getenv("MINIMAX_MAX_TOKENS", "131072"))
 _PERPLEXITY_MAX_TOKENS = int(os.getenv("PERPLEXITY_MAX_TOKENS", "16000"))
 _XAI_MAX_TOKENS = int(os.getenv("XAI_MAX_TOKENS", "16000"))
 _OPENROUTER_MAX_TOKENS = int(os.getenv("OPENROUTER_MAX_TOKENS", "30000"))
 _KILO_MAX_TOKENS = int(os.getenv("KILO_MAX_TOKENS", "30000"))
 _MIMO_MAX_TOKENS = int(os.getenv("MIMO_MAX_TOKENS", "32768"))
-_DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "32768"))
+_DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "131072"))
+_COMMANDCODE_MAX_TOKENS = int(os.getenv("COMMANDCODE_MAX_TOKENS", "131072"))
 
 
 # 지원하는 LLM 제공자 목록
@@ -125,8 +126,9 @@ LLM_PROVIDERS: Dict[str, LLMProvider] = {
         model="MiniMax-M3",
         env_key="MINIMAX_API_KEY",
         max_tokens=_MINIMAX_MAX_TOKENS,
+        reasoning_effort=os.getenv("MINIMAX_REASONING_EFFORT", "low"),
         max_tokens_api_field="max_completion_tokens",
-        # 공식 최대 1M tokens, 표준 요금 구간 512K (platform.minimax.io)
+        # 공식 최대 1M tokens, 표준 요금 구간 512K, 권장 출력 131072 (platform.minimax.io)
         max_input_chars=int(os.getenv(
             "MINIMAX_MAX_INPUT_CHARS",
             str(_input_chars_from_context(512_000, _MINIMAX_MAX_TOKENS)),
@@ -182,6 +184,19 @@ LLM_PROVIDERS: Dict[str, LLMProvider] = {
         env_key="KILO_API_KEY",
         max_tokens=_KILO_MAX_TOKENS,
         max_input_chars=int(os.getenv("KILO_MAX_INPUT_CHARS", "0")),  # 0 = 무제한 (기본 모델 2M context)
+    ),
+    "commandcode": LLMProvider(
+        name="CommandCode (DeepSeek V4.1 Flash)",
+        api_url=os.getenv("COMMANDCODE_BASE_URL", "https://api.commandcode.ai/provider/v1").rstrip("/") + "/chat/completions",
+        model=os.getenv("COMMANDCODE_MODEL", "deepseek/deepseek-v4.1-flash"),
+        env_key="COMMANDCODE_API_KEY",
+        max_tokens=_COMMANDCODE_MAX_TOKENS,
+        reasoning_effort=os.getenv("COMMANDCODE_REASONING_EFFORT", ""),
+        # deepseek-v4.1-flash (1017): 1M context, 최대 출력 384K tokens (commandcode.ai)
+        max_input_chars=int(os.getenv(
+            "COMMANDCODE_MAX_INPUT_CHARS",
+            str(_input_chars_from_context(1_000_000, _COMMANDCODE_MAX_TOKENS)),
+        )),
     ),
     "mimo": LLMProvider(
         name="Xiaomi MiMo",

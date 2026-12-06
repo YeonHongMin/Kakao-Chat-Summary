@@ -247,8 +247,43 @@ def strip_reasoning(content: str) -> str:
     return content.strip()
 
 
+def sanitize_heading_tags(html: str) -> str:
+    """깨진 <h1~6> 닫힘 태그(</h>, </hp>, </h2p>, 레벨 불일치, 줄 끝 미닫힘 등)를 정규화한다.
+
+    웹 브라우저는 HTML5 자동 복구로 넘어가지만 Qt QTextBrowser는 </h> 등을 무시해
+    이후 본문 전체가 큰 제목 폰트로 깨지는 문제를 원천 방지한다.
+    """
+    if not html:
+        return html
+
+    # 1) 같은 줄에서 <hN ...>으로 열고 </h>, </hp>, </hMp>, </hM> 등 잘못 닫은 경우 → </hN>으로 교정
+    fixed = re.sub(
+        r'<h([1-6])(\b[^>]*)>(.*?)</h(?:[1-6]?p?|[1-6])?>',
+        r'<h\1\2>\3</h\1>',
+        html,
+        flags=re.IGNORECASE,
+    )
+
+    # 2) 줄 단위로 <hN>이 열렸는데 같은 줄에 </hN>이 없는 경우 줄 끝에 </hN> 자동 보충
+    out_lines = []
+    for line in fixed.splitlines():
+        m = re.search(r'<h([1-6])\b[^>]*>', line, flags=re.IGNORECASE)
+        if m:
+            lvl = m.group(1)
+            if not re.search(rf'</h{lvl}\s*>', line, flags=re.IGNORECASE):
+                # 끝에 잘못 붙은 </p> 등이 있으면 정리 후 </hN> 닫기
+                cleaned = re.sub(r'</p>\s*$', '', line.rstrip(), flags=re.IGNORECASE)
+                line = f"{cleaned}</h{lvl}>"
+        out_lines.append(line)
+    fixed = "\n".join(out_lines)
+
+    # 3) 단독으로 남은 고아 </h>, </hp>, </hNp> 태그 제거 (정상 </h1~6>은 보존)
+    fixed = re.sub(r'</h(?:p|[1-6]p)?>', '', fixed, flags=re.IGNORECASE)
+    return fixed
+
+
 def clean_foreign_chars(content: str) -> str:
-    """한자 → 한글 독음 변환, 일본어(히라가나/가타카나) 제거."""
+    """한자 → 한글 독음 변환, 일본어(히라가나/가타카나) 제거 및 깨진 헤딩 태그 보정."""
     # 1) 한자(CJK) → 한글 독음 변환
     content = hanja.translate(content, 'substitution')
     # 2) 일본어 히라가나(\u3040-\u309f), 가타카나(\u30a0-\u30ff) 제거
@@ -258,6 +293,8 @@ def clean_foreign_chars(content: str) -> str:
     content = re.sub(r'(?m)^###\s+(.+?)$', r'<h3>\1</h3>', content)
     # 또한 볼드체(**텍스트**) 변환
     content = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', content)
+    # 4) 깨진 헤딩 태그(</h>, </hp>, 미닫힘 <h1~6>) 정규화
+    content = sanitize_heading_tags(content)
     return content
 
 
@@ -507,19 +544,500 @@ def _post_with_cancel(url: str, cancel_event: Optional[threading.Event], **kwarg
     return result["response"]
 
 
+_SYSTEM_PROMPT = (
+    "You are a native South Korean AI assistant. You MUST write your response ONLY in pure Korean (Hangul) "
+    "and English. You are STRICTLY FORBIDDEN from outputting any Chinese characters (Hanzi/漢字/中文, e.g., 們, 推荐, 暂), "
+    "Japanese characters (Hiragana/Katakana/Kanji, e.g., なし, が), or Arabic. Translate everything into natural Korean. "
+    "If there is no data, say '없음'."
+)
+
+# 단일 패스 대화 텍스트 안전 임계값 (초과 시 줄 경계 기준으로 자동 분할 요약 후 병합)
+_SINGLE_PASS_CHAR_LIMIT = 240_000
+_MAX_CONTINUATIONS = 3
+
+
+def ensure_all_raw_urls_in_html(html_content: str, raw_text: str) -> str:
+    """원본 대화(raw_text)의 모든 URL이 상세 분석 HTML의 url-card 섹션에 100% 포함되도록 자동 보강한다."""
+    if not raw_text or not html_content:
+        return html_content
+
+    from html import escape as html_escape
+    from url_extractor import extract_urls_from_original_text, normalize_url
+
+    raw_urls = extract_urls_from_original_text(raw_text)
+    if not raw_urls:
+        return html_content
+
+    # 이미 url-card에 들어 있는 정규화 URL 집합
+    existing_card_urls: set[str] = set()
+    for card in re.finditer(r'<div\s+class="url-card">(.*?)</div>', html_content, re.DOTALL):
+        href = re.search(r'<a\s+href="(https?://[^"]+)"', card.group(1))
+        if href:
+            norm = normalize_url(href.group(1))
+            if norm:
+                existing_card_urls.add(norm)
+
+    missing_cards: list[str] = []
+    for norm_url, descs in raw_urls.items():
+        if norm_url in existing_card_urls:
+            continue
+        title = descs[0] if descs else "대화 내 공유 링크"
+        detail_lines = descs[1:] if len(descs) > 1 else ["내용 · 원본 대화에서 추출된 공유 링크"]
+        safe_url = html_escape(norm_url, quote=True)
+        safe_title = html_escape(title)
+        li_html = "\n".join(
+            f"<li><strong>{html_escape(d.split(' · ', 1)[0])}</strong> · {html_escape(d.split(' · ', 1)[1])}</li>"
+            if " · " in d else f"<li>{html_escape(d)}</li>"
+            for d in detail_lines
+        )
+        card_block = (
+            '<div class="url-card">\n'
+            f'<p><a href="{safe_url}">{safe_url}</a></p>\n'
+            f'<h3>{safe_title}</h3>\n'
+            f'<ul class="url-details">\n{li_html}\n</ul>\n'
+            '</div>'
+        )
+        missing_cards.append(card_block)
+
+    if not missing_cards:
+        return html_content
+
+    cards_joined = "\n\n".join(missing_cards)
+    if re.search(r'<h2>\s*🔗\s*공유된 URL 모음\s*</h2>', html_content):
+        return html_content.rstrip() + "\n\n" + cards_joined
+    return html_content.rstrip() + "\n\n<h2>🔗 공유된 URL 모음</h2>\n\n" + cards_joined
+
+
+def _trim_incomplete_tail(html_text: str) -> str:
+    """출력 잘림(finish_reason=='length') 시 끊긴 마지막 반쪽 태그/블록을 안전한 닫힘 경계까지 정리한다."""
+    s = html_text.rstrip()
+    if not s:
+        return s
+
+    # 열린 '<'가 닫히지 않은 채 끝났으면 제거
+    last_lt = s.rfind("<")
+    last_gt = s.rfind(">")
+    if last_lt > last_gt:
+        s = s[:last_lt].rstrip()
+
+    # 안전한 블록 닫힘 태그 경계 중 가장 마지막 위치 탐색 (뒤쪽 2500자 이내일 때만 잘라내어 대량 유실 방지)
+    best_end = -1
+    for closing in ("</div>", "</blockquote>", "</ul>", "</ol>", "</p>", "</h2>"):
+        idx = s.rfind(closing)
+        if idx != -1:
+            end_pos = idx + len(closing)
+            if end_pos > best_end:
+                best_end = end_pos
+
+    if best_end != -1 and (len(s) - best_end) <= 2500:
+        return s[:best_end]
+    return s
+
+
+def _strip_continuation_fragment(fragment: str) -> str:
+    """이어쓰기(Continuation) 응답에서 추론 블록·코드펜스·중복 헤더를 제거한다."""
+    fragment = re.sub(r'<think>.*?</think>', '', fragment, flags=re.DOTALL)
+    fragment = re.sub(r'^```(?:html)?\s*', '', fragment.strip(), flags=re.IGNORECASE)
+    fragment = re.sub(r'\s*```$', '', fragment.strip())
+    # 혹시 첫 HTML 태그 이전에 설명 문구가 섞여 있으면 첫 태그부터 사용
+    tag_match = re.search(r'<(?:h[1-6]|p|ul|ol|li|blockquote|div)\b', fragment, flags=re.IGNORECASE)
+    if tag_match and tag_match.start() > 30:
+        fragment = fragment[tag_match.start():]
+    return clean_foreign_chars(fragment.strip())
+
+
+def _split_chat_into_chunks(text: str, chunk_char_limit: int) -> list[str]:
+    """대용량 대화를 줄 경계 기준으로 시간순 분할한다 (중간 문장 절단 없음)."""
+    if len(text) <= chunk_char_limit:
+        return [text]
+
+    lines = text.splitlines(keepends=True)
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+
+    for line in lines:
+        if cur and (cur_len + len(line) > chunk_char_limit):
+            chunks.append("".join(cur))
+            cur = [line]
+            cur_len = len(line)
+        else:
+            cur.append(line)
+            cur_len += len(line)
+
+    if cur:
+        chunks.append("".join(cur))
+    return chunks
+
+
+def _merge_chunked_detail_html(chunks_html: list[str], room_name: str, date_str: str) -> str:
+    """시간순 분할 요약된 여러 HTML 본문을 토픽 번호 재정렬 + 하단 섹션 통합으로 하나의 HTML로 병합한다."""
+    if not chunks_html:
+        return ""
+    if len(chunks_html) == 1:
+        return chunks_html[0]
+
+    first_header = ""
+    topic_blocks: list[str] = []
+    emotion_items: list[str] = []
+    insight_items: list[str] = []
+    url_cards: list[str] = []
+    seen_card_urls: set[str] = set()
+
+    from url_extractor import normalize_url
+
+    special_re = re.compile(r'<h2>\s*(?:📊|🎯|🔗).*?</h2>', re.DOTALL)
+
+    for idx, ch_html in enumerate(chunks_html):
+        first_h2 = re.search(r'<h2>', ch_html)
+        head_part = ch_html[:first_h2.start()].strip() if first_h2 else ch_html.strip()
+        rest_part = ch_html[first_h2.start():] if first_h2 else ""
+
+        if idx == 0 and head_part:
+            first_header = head_part
+
+        # 토픽 영역과 하단 특수 섹션(📊/🎯/🔗) 분리
+        sp_match = special_re.search(rest_part)
+        topics_raw = rest_part[:sp_match.start()] if sp_match else rest_part
+        bottom_raw = rest_part[sp_match.start():] if sp_match else ""
+
+        # 개별 <h2> 토픽 블록 추출
+        t_splits = list(re.finditer(r'<h2>(.*?)</h2>', topics_raw, re.DOTALL))
+        for ti, tm in enumerate(t_splits):
+            start = tm.start()
+            end = t_splits[ti + 1].start() if ti + 1 < len(t_splits) else len(topics_raw)
+            block = topics_raw[start:end].strip()
+            if block:
+                topic_blocks.append(block)
+
+        # 📊 감정/온도 분석 <li> 수집
+        em_sec = re.search(r'<h2>\s*📊.*?</h2>(.*?)(?=<h2>|\Z)', bottom_raw, re.DOTALL)
+        if em_sec:
+            for li in re.findall(r'<li>.*?</li>', em_sec.group(1), re.DOTALL):
+                emotion_items.append(li.strip())
+
+        # 🎯 핵심 시사점 <li> 수집
+        in_sec = re.search(r'<h2>\s*🎯.*?</h2>(.*?)(?=<h2>|\Z)', bottom_raw, re.DOTALL)
+        if in_sec:
+            for li in re.findall(r'<li>.*?</li>', in_sec.group(1), re.DOTALL):
+                insight_items.append(li.strip())
+
+        # 🔗 url-card 중복 제거 수집
+        for card_m in re.finditer(r'<div\s+class="url-card">.*?</div>', bottom_raw, re.DOTALL):
+            card_str = card_m.group(0).strip()
+            href_m = re.search(r'<a\s+href="(https?://[^"]+)"', card_str)
+            norm_u = normalize_url(href_m.group(1)) if href_m else ""
+            if norm_u and norm_u in seen_card_urls:
+                continue
+            if norm_u:
+                seen_card_urls.add(norm_u)
+            url_cards.append(card_str)
+
+    # 토픽 번호 1..N 재부여
+    renumbered_topics: list[str] = []
+    for num, block in enumerate(topic_blocks, 1):
+        block = re.sub(
+            r'^<h2>\s*(?:\d+\s*[\.\)]\s*)?',
+            f'<h2>{num}. ',
+            block,
+            count=1,
+        )
+        renumbered_topics.append(block)
+
+    out_parts: list[str] = []
+    if first_header:
+        out_parts.append(first_header)
+    else:
+        out_parts.append(f"<h1>🧠 {room_name} 심층 대화 분석 ({date_str})</h1>")
+
+    out_parts.extend(renumbered_topics)
+
+    if emotion_items:
+        out_parts.append("<h2>📊 오늘의 감정/온도 분석</h2>\n<ul>\n" + "\n".join(emotion_items) + "\n</ul>")
+    if insight_items:
+        out_parts.append("<h2>🎯 핵심 시사점</h2>\n<ol>\n" + "\n".join(insight_items) + "\n</ol>")
+    if url_cards:
+        out_parts.append("<h2>🔗 공유된 URL 모음</h2>\n\n" + "\n\n".join(url_cards))
+
+    return "\n\n".join(p for p in out_parts if p.strip())
+
+
+def _post_chat_completion_once(
+    provider: str,
+    provider_info,
+    headers: Dict[str, str],
+    messages: list[Dict[str, str]],
+    cancel_event: Optional[threading.Event],
+    log_prefix: str,
+) -> Dict[str, Any]:
+    """단일 Chat Completions 호출 (재시도 및 reasoning_effort 미지원 폴백 포함)."""
+    global _last_chatgpt_request_time
+    from full_config import config
+
+    token_field = provider_info.max_tokens_api_field or "max_tokens"
+    payload: Dict[str, Any] = {
+        "model": provider_info.model,
+        "temperature": 0.5,
+        "messages": messages,
+        token_field: provider_info.max_tokens,
+    }
+    if provider_info.thinking_disabled:
+        payload["thinking"] = {"type": "disabled"}
+    if provider_info.reasoning_effort:
+        payload["reasoning_effort"] = provider_info.reasoning_effort
+
+    max_retries = 3
+    retry_delay = 2
+    stripped_reasoning_param = False
+
+    for attempt in range(max_retries):
+        if _is_cancelled(cancel_event):
+            return {"success": False, "error": "취소됨", "cancelled": True}
+
+        if provider == "chatgpt":
+            elapsed_rl = time.time() - _last_chatgpt_request_time
+            if elapsed_rl < _CHATGPT_RATE_LIMIT_DELAY and _last_chatgpt_request_time > 0:
+                if _sleep_interruptible(_CHATGPT_RATE_LIMIT_DELAY - elapsed_rl, cancel_event):
+                    return {"success": False, "error": "취소됨", "cancelled": True}
+
+        request_start = None
+        try:
+            logger.info(f"{log_prefix} [Detail/{provider_info.name}] 요청 전송... (시도 {attempt + 1}/{max_retries})")
+            request_start = time.time()
+            if provider == "chatgpt":
+                _last_chatgpt_request_time = time.time()
+
+            response = _post_with_cancel(
+                provider_info.api_url,
+                cancel_event,
+                headers=headers,
+                json=payload,
+                timeout=(60, config.api_timeout),
+            )
+            if response is None:
+                logger.info(f"{log_prefix} [Detail/{provider_info.name}] ⏹️ 취소됨")
+                return {"success": False, "error": "취소됨", "cancelled": True}
+
+            elapsed = time.time() - request_start
+
+            # reasoning_effort 파라미터를 지원하지 않는 게이트웨이/버전일 경우 제거 후 즉시 재시도
+            if (
+                response.status_code == 400
+                and "reasoning_effort" in payload
+                and not stripped_reasoning_param
+                and ("reasoning" in response.text.lower() or "extra_forbidden" in response.text.lower() or "unknown" in response.text.lower())
+            ):
+                logger.warning(f"{log_prefix} [Detail/{provider_info.name}] reasoning_effort 파라미터 제외 후 즉시 재시도")
+                payload.pop("reasoning_effort", None)
+                stripped_reasoning_param = True
+                response = _post_with_cancel(
+                    provider_info.api_url,
+                    cancel_event,
+                    headers=headers,
+                    json=payload,
+                    timeout=(60, config.api_timeout),
+                )
+                if response is None:
+                    return {"success": False, "error": "취소됨", "cancelled": True}
+                elapsed = time.time() - request_start
+
+            if response.status_code == 200:
+                try:
+                    data = response.json()
+                except json.JSONDecodeError as e:
+                    preview = response.text[:300].replace("\n", " ")
+                    error_msg = f"응답 JSON 파싱 실패: {e}"
+                    logger.error(f"{log_prefix} [Detail/{provider_info.name}] {error_msg}. body={preview}")
+                    return {"success": False, "error": error_msg}
+
+                error_msg = _extract_error_message(data)
+                if error_msg:
+                    logger.warning(f"{log_prefix} [Detail/{provider_info.name}] API 오류 응답 ({elapsed:.0f}초): {error_msg}")
+                    if attempt < max_retries - 1:
+                        if _sleep_interruptible(retry_delay, cancel_event):
+                            return {"success": False, "error": "취소됨", "cancelled": True}
+                        retry_delay *= 2
+                        continue
+                    return {"success": False, "error": error_msg}
+
+                if "base_resp" in data and data["base_resp"].get("status_code") != 0:
+                    error_msg = data["base_resp"].get("status_msg", "Unknown error")
+                    return {"success": False, "error": error_msg}
+
+                choices = data.get("choices")
+                if not isinstance(choices, list) or not choices:
+                    error_msg = f"예상과 다른 응답 형식: keys={sorted(data.keys())}"
+                    logger.warning(f"{log_prefix} [Detail/{provider_info.name}] {error_msg}")
+                    if attempt < max_retries - 1:
+                        if _sleep_interruptible(retry_delay, cancel_event):
+                            return {"success": False, "error": "취소됨", "cancelled": True}
+                        retry_delay *= 2
+                        continue
+                    return {"success": False, "error": error_msg}
+
+                choice = choices[0]
+                message = choice.get("message") or {}
+                raw_content = message.get("content") or ""
+                if not raw_content.strip() and message.get("reasoning_content"):
+                    raw_content = message["reasoning_content"]
+                usage = data.get("usage", {})
+                finish_reason = choice.get("finish_reason", "unknown")
+
+                return {
+                    "success": True,
+                    "raw_content": raw_content,
+                    "finish_reason": finish_reason,
+                    "usage": usage,
+                    "elapsed": elapsed,
+                }
+
+            elif response.status_code >= 500 or response.status_code == 429:
+                logger.warning(f"{log_prefix} API Error {response.status_code}. 재시도 대기 {retry_delay}s...")
+                if _sleep_interruptible(retry_delay, cancel_event):
+                    return {"success": False, "error": "취소됨", "cancelled": True}
+                retry_delay *= 2
+                continue
+            else:
+                error_msg = f"API Error {response.status_code}: {response.text[:200]}"
+                logger.info(f"{log_prefix} [Detail/{provider_info.name}] ❌ 실패 ({elapsed:.0f}초): API Error {response.status_code}")
+                return {"success": False, "error": error_msg}
+
+        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as e:
+            logger.warning(f"{log_prefix} Network Error: {e}. 재시도 대기 {retry_delay}s...")
+            if _sleep_interruptible(retry_delay, cancel_event):
+                return {"success": False, "error": "취소됨", "cancelled": True}
+            retry_delay *= 2
+            continue
+        except Exception as e:
+            logger.exception(f"{log_prefix} 상세 분석 API 호출 중 예외 발생")
+            return {"success": False, "error": str(e)}
+
+    return {"success": False, "error": f"{max_retries}회 재시도 후 실패"}
+
+
+def _call_single_detail_with_continuation(
+    chunk_text: str,
+    room_name: str,
+    date_str: str,
+    provider: str,
+    provider_info,
+    headers: Dict[str, str],
+    cancel_event: Optional[threading.Event],
+    log_prefix: str,
+) -> Dict[str, Any]:
+    """단일 구간 상세 분석 호출 + 출력 길이 한도(finish_reason=='length') 시 자동 이어쓰기(최대 3회)."""
+    prompt = generate_detail_prompt(chunk_text, room_name, date_str)
+    base_messages = [
+        {"role": "system", "content": _SYSTEM_PROMPT},
+        {"role": "user", "content": prompt},
+    ]
+
+    max_validation_retries = 3
+    retry_delay = 2
+
+    for val_attempt in range(max_validation_retries):
+        res = _post_chat_completion_once(
+            provider, provider_info, headers, base_messages, cancel_event, log_prefix
+        )
+        if not res.get("success"):
+            return res
+
+        content = clean_foreign_chars(strip_reasoning(res["raw_content"]))
+        finish_reason = res["finish_reason"]
+        total_elapsed = res["elapsed"]
+        total_usage = dict(res.get("usage") or {})
+
+        # 출력 한도 도달 시 잘린 지점부터 자동 이어쓰기 (Continuation)
+        cont_round = 0
+        while finish_reason == "length" and cont_round < _MAX_CONTINUATIONS:
+            cont_round += 1
+            content = _trim_incomplete_tail(content)
+            tail_context = content[-2500:] if len(content) > 2500 else content
+            logger.warning(
+                f"{log_prefix} [Detail/{provider_info.name}] 🔄 출력 길이 도달 → 자동 이어쓰기 {cont_round}/{_MAX_CONTINUATIONS} 실행..."
+            )
+            cont_instruction = (
+                "직전 HTML 출력이 최대 출력 토큰 한도로 중간에 끊겼습니다.\n"
+                "아래 [직전 마지막 출력 구간] 바로 다음 내용부터 **절대 앞부분을 반복하지 말고** 이어서 순수 HTML 태그로만 작성해 끝까지 완성하세요.\n"
+                "남은 토픽들과 `<h2>📊 오늘의 감정/온도 분석</h2>`, `<h2>🎯 핵심 시사점</h2>`, `<h2>🔗 공유된 URL 모음</h2>` 섹션까지 모두 빠짐없이 마무리하세요.\n\n"
+                f"[직전 마지막 출력 구간]\n{tail_context}\n\n"
+                "위 내용 바로 다음 HTML 태그부터 이어서 출력:"
+            )
+            cont_messages = [
+                {"role": "system", "content": _SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+                {"role": "assistant", "content": content},
+                {"role": "user", "content": cont_instruction},
+            ]
+            cont_res = _post_chat_completion_once(
+                provider, provider_info, headers, cont_messages, cancel_event,
+                f"{log_prefix}[이어쓰기 {cont_round}]"
+            )
+            if not cont_res.get("success"):
+                logger.warning(f"{log_prefix} 이어쓰기 {cont_round} 실패 ({cont_res.get('error')}) — 현재까지 확보된 내용 유지")
+                break
+
+            piece = _strip_continuation_fragment(cont_res["raw_content"])
+            total_elapsed += cont_res["elapsed"]
+            c_usage = cont_res.get("usage") or {}
+            if isinstance(total_usage.get("total_tokens"), int) and isinstance(c_usage.get("total_tokens"), int):
+                total_usage["total_tokens"] += c_usage["total_tokens"]
+
+            if piece:
+                content = sanitize_heading_tags(content.rstrip() + "\n" + piece)
+            finish_reason = cont_res["finish_reason"]
+
+        if finish_reason == "length":
+            logger.warning(
+                f"{log_prefix} [Detail/{provider_info.name}] ⚠️ {_MAX_CONTINUATIONS}회 이어쓰기 후에도 출력 상한 도달 ({total_elapsed:.0f}초)"
+            )
+            _body = content.strip()
+            if _body and "<h2>" not in _body and len(_body) >= 100:
+                content = (
+                    '<h2>⚠️ 부분 분석</h2>\n'
+                    f'<div class="detail-partial-output">\n{_body}\n</div>'
+                )
+
+        # 원본 대화 URL 100% 무손실 보강 + 본문 토픽 인라인 링크 보정
+        before_cards = len(re.findall(r'<div\s+class="url-card">', content))
+        content = ensure_all_raw_urls_in_html(content, chunk_text)
+        after_cards = len(re.findall(r'<div\s+class="url-card">', content))
+        if after_cards > before_cards:
+            logger.info(f"{log_prefix} [Detail] 원본 대화 기반 누락 URL 카드 {after_cards - before_cards}개 자동 보충")
+
+        linked = auto_link_topics_in_html(content, chunk_text)
+        added_links = linked.count("<a href=") - content.count("<a href=")
+        if added_links > 0:
+            logger.info(f"{log_prefix} [Detail] 본문 토픽 링크 {added_links}개 자동 보정")
+        content = sanitize_heading_tags(linked)
+
+        validation = validate_detail_response(content)
+        if not validation["valid"]:
+            logger.warning(f"{log_prefix} [Detail/{provider_info.name}] ⚠️ 응답 검증 실패 ({total_elapsed:.0f}초): {validation['reason']}")
+            if val_attempt < max_validation_retries - 1:
+                if _sleep_interruptible(retry_delay, cancel_event):
+                    return {"success": False, "error": "취소됨", "cancelled": True}
+                retry_delay *= 2
+                continue
+            return {"success": False, "error": validation["reason"]}
+
+        tokens = total_usage.get("total_tokens", "?")
+        logger.info(f"{log_prefix} [Detail/{provider_info.name}] ✅ 성공 ({total_elapsed:.0f}초, {tokens} tokens, 이어쓰기={cont_round}회)")
+        logger.info(f"{log_prefix} API Call Success. Tokens used: {total_usage}")
+        return {"success": True, "content": content, "usage": total_usage}
+
+    return {"success": False, "error": "응답 검증 재시도 초과"}
+
+
 def call_detail_llm(text: str, room_name: str, date_str: str,
                     provider: str = "minimax",
                     cancel_event: Optional[threading.Event] = None) -> Dict[str, Any]:
     """
-    상세 분석을 위한 LLM API 호출.
-
-    기존 LLMClient를 수정하지 않고, full_config의 설정만 재사용합니다.
+    상세 분석을 위한 LLM API 호출 (대용량 자동 분할 요약 + 출력 잘림 자동 이어쓰기 + 원본 URL 100% 보강).
 
     Returns:
         {"success": bool, "content": str, "error": str}
     """
-    global _last_chatgpt_request_time
-
     from full_config import config, LLM_PROVIDERS
 
     provider_info = LLM_PROVIDERS.get(provider)
@@ -535,206 +1053,52 @@ def call_detail_llm(text: str, room_name: str, date_str: str,
     if _is_cancelled(cancel_event):
         return {"success": False, "error": "취소됨", "cancelled": True}
 
-    # ChatGPT Rate Limit
-    if provider == "chatgpt":
-        elapsed = time.time() - _last_chatgpt_request_time
-        if elapsed < _CHATGPT_RATE_LIMIT_DELAY and _last_chatgpt_request_time > 0:
-            wait_time = _CHATGPT_RATE_LIMIT_DELAY - elapsed
-            logger.info(f"{_logpfx} [Detail/ChatGPT] Rate Limit 대기 {wait_time:.1f}s...")
-            if _sleep_interruptible(wait_time, cancel_event):
-                return {"success": False, "error": "취소됨", "cancelled": True}
-
-    # 입력 컨텍스트 초과 방지
-    text = _truncate_input_text(text, provider_info, _logpfx)
-
-    prompt = generate_detail_prompt(text, room_name, date_str)
-
-    headers = {
-        "Content-Type": "application/json"
-    }
+    headers = {"Content-Type": "application/json"}
     if provider == "mimo":
-        # MiMo 공식 문서: api-key 헤더 (Token Plan / 종량제 공통)
         headers["api-key"] = api_key
     else:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    token_field = provider_info.max_tokens_api_field or "max_tokens"
+    # 단일 패스 최대 문자 수 결정 (컨텍스트 상한 및 출력 안정성 동시 고려 — 잘라버리는 대신 분할 요약 수행)
+    chunk_limit = _SINGLE_PASS_CHAR_LIMIT
+    if provider_info.max_input_chars > 0:
+        chunk_limit = min(chunk_limit, max(30_000, provider_info.max_input_chars - 6_000))
+    if provider_info.max_input_bytes > 0:
+        approx_chars = max(20_000, provider_info.max_input_bytes // 3 - 4_000)
+        chunk_limit = min(chunk_limit, approx_chars)
 
-    payload = {
-        "model": provider_info.model,
-        "temperature": 0.5,
-        "messages": [
-            {"role": "system", "content": "You are a native South Korean AI assistant. You MUST write your response ONLY in pure Korean (Hangul) and English. You are STRICTLY FORBIDDEN from outputting any Chinese characters (Hanzi/漢字/中文, e.g., 們, 推荐, 暂), Japanese characters (Hiragana/Katakana/Kanji, e.g., なし, が), or Arabic. Translate everything into natural Korean. If there is no data, say '없음'."},
-            {"role": "user", "content": prompt}
-        ]
-    }
-    payload[token_field] = provider_info.max_tokens
-    if provider_info.thinking_disabled:
-        payload["thinking"] = {"type": "disabled"}
-    if provider_info.reasoning_effort:
-        payload["reasoning_effort"] = provider_info.reasoning_effort
+    chunks = _split_chat_into_chunks(text, chunk_limit)
+    if len(chunks) == 1:
+        return _call_single_detail_with_continuation(
+            chunks[0], room_name, date_str, provider, provider_info, headers, cancel_event, _logpfx
+        )
 
-    max_retries = 3
-    retry_delay = 2
+    logger.info(
+        f"{_logpfx} [Detail/{provider_info.name}] 📦 대용량 대화({len(text):,}자) → {len(chunks)}개 구간으로 분할 분석 시작"
+    )
+    chunk_htmls: list[str] = []
+    combined_tokens = 0
 
-    for attempt in range(max_retries):
+    for idx, ch in enumerate(chunks, 1):
         if _is_cancelled(cancel_event):
             return {"success": False, "error": "취소됨", "cancelled": True}
+        part_res = _call_single_detail_with_continuation(
+            ch, room_name, f"{date_str} ({idx}/{len(chunks)})",
+            provider, provider_info, headers, cancel_event,
+            f"{_logpfx}[구간 {idx}/{len(chunks)}]"
+        )
+        if not part_res.get("success"):
+            return part_res
+        chunk_htmls.append(part_res["content"])
+        u_tok = (part_res.get("usage") or {}).get("total_tokens")
+        if isinstance(u_tok, int):
+            combined_tokens += u_tok
 
-        request_start = None
-        try:
-            logger.info(f"{_logpfx} [Detail/{provider_info.name}] 요청 전송... (시도 {attempt + 1}/{max_retries})")
-            request_start = time.time()
-
-            if provider == "chatgpt":
-                _last_chatgpt_request_time = time.time()
-
-            response = _post_with_cancel(
-                provider_info.api_url,
-                cancel_event,
-                headers=headers,
-                json=payload,
-                timeout=(60, config.api_timeout),
-            )
-            if response is None:
-                logger.info(f"{_logpfx} [Detail/{provider_info.name}] ⏹️ 취소됨")
-                return {"success": False, "error": "취소됨", "cancelled": True}
-
-            elapsed = time.time() - request_start
-
-            if response.status_code == 200:
-                try:
-                    data = response.json()
-                except json.JSONDecodeError as e:
-                    preview = response.text[:300].replace("\n", " ")
-                    error_msg = f"응답 JSON 파싱 실패: {e}"
-                    logger.error(
-                        f"{_logpfx} [Detail/{provider_info.name}] {error_msg}. body={preview}"
-                    )
-                    logger.info(
-                        f"{_logpfx} [Detail/{provider_info.name}] ❌ 실패 ({elapsed:.0f}초): 응답 JSON 파싱 실패"
-                    )
-                    return {"success": False, "error": error_msg}
-
-                error_msg = _extract_error_message(data)
-                if error_msg:
-                    logger.warning(
-                        f"{_logpfx} [Detail/{provider_info.name}] API 오류 응답 ({elapsed:.0f}초): {error_msg}"
-                    )
-                    if attempt < max_retries - 1:
-                        if _sleep_interruptible(retry_delay, cancel_event):
-                            return {"success": False, "error": "취소됨", "cancelled": True}
-                        retry_delay *= 2
-                        continue
-                    logger.info(
-                        f"{_logpfx} [Detail/{provider_info.name}] ❌ 실패 ({elapsed:.0f}초): {error_msg}"
-                    )
-                    return {"success": False, "error": error_msg}
-
-                # MiniMax 에러 체크
-                if "base_resp" in data and data["base_resp"].get("status_code") != 0:
-                    error_msg = data["base_resp"].get("status_msg", "Unknown error")
-                    logger.info(
-                        f"{_logpfx} [Detail/{provider_info.name}] ❌ 실패 ({elapsed:.0f}초): {error_msg}"
-                    )
-                    return {"success": False, "error": error_msg}
-
-                choices = data.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    error_msg = f"예상과 다른 응답 형식: keys={sorted(data.keys())}"
-                    logger.warning(f"{_logpfx} [Detail/{provider_info.name}] {error_msg}")
-                    if attempt < max_retries - 1:
-                        if _sleep_interruptible(retry_delay, cancel_event):
-                            return {"success": False, "error": "취소됨", "cancelled": True}
-                        retry_delay *= 2
-                        continue
-                    logger.info(
-                        f"{_logpfx} [Detail/{provider_info.name}] ❌ 실패 ({elapsed:.0f}초): 응답 형식 오류"
-                    )
-                    return {"success": False, "error": error_msg}
-
-                choice = choices[0]
-                message = choice.get("message") or {}
-                content = message.get("content") or ""
-                # thinking 모드 응답은 reasoning_content에만 올 수 있음 (비활성화 권장)
-                if not content.strip() and message.get("reasoning_content"):
-                    content = message["reasoning_content"]
-                usage = data.get("usage", {})
-
-                # 추론 내용 제거 + 한자/일본어 후처리 + 본문 토픽 링크 보정
-                content = strip_reasoning(content)
-                content = clean_foreign_chars(content)
-                linked = auto_link_topics_in_html(content, text)
-                added_links = linked.count("<a href=") - content.count("<a href=")
-                if added_links > 0:
-                    logger.info(f"{_logpfx} [Detail] 본문 토픽 링크 {added_links}개 자동 보정")
-                content = linked
-
-                # finish_reason 체크
-                finish_reason = choice.get("finish_reason", "unknown")
-                if finish_reason == "length":
-                    comp_tokens = usage.get("completion_tokens", "?")
-                    logger.warning(
-                        f"{_logpfx} [Detail/{provider_info.name}] ⚠️ 응답 잘림 ({elapsed:.0f}초): "
-                        f"{token_field}={provider_info.max_tokens} 요청, completion_tokens={comp_tokens}"
-                    )
-                    logger.info(
-                        f"{_logpfx} [Detail/{provider_info.name}] ⚠️ 경고 ({elapsed:.0f}초): 응답이 너무 길어 중간에 잘렸습니다."
-                    )
-                    # 잘린 시점에 <h2> 앞부분이 없으면 검증만 실패하고 긴 요청이 허사로 재시도됨 → 최소 구조 삽입
-                    _body = content.strip()
-                    if _body and "<h2>" not in _body and len(_body) >= 100:
-                        content = (
-                            '<h2>⚠️ 부분 분석 (출력 길이 한도로 중간에 잘림)</h2>\n'
-                            '<div class="detail-partial-output">\n'
-                            f"{_body}\n</div>"
-                        )
-                    content += '\n<blockquote><p style="color: #ff7b72;"><strong>⚠️ 경고:</strong> 대화량이 방대하여 AI의 최대 출력 길이를 초과했습니다. 마지막 부분이 잘렸습니다.</p></blockquote>'
-
-                # 검증
-                validation = validate_detail_response(content)
-                if not validation["valid"]:
-                    logger.warning(f"{_logpfx} [Detail/{provider_info.name}] ⚠️ 응답 검증 실패 ({elapsed:.0f}초): {validation['reason']}")
-                    if attempt < max_retries - 1:
-                        if _sleep_interruptible(retry_delay, cancel_event):
-                            return {"success": False, "error": "취소됨", "cancelled": True}
-                        retry_delay *= 2
-                        continue
-                    logger.info(
-                        f"{_logpfx} [Detail/{provider_info.name}] ❌ 실패 ({elapsed:.0f}초): {validation['reason']}"
-                    )
-                    return {"success": False, "error": validation["reason"]}
-
-                tokens = usage.get("total_tokens", "?")
-                logger.info(f"{_logpfx} [Detail/{provider_info.name}] ✅ 성공 ({elapsed:.0f}초, {tokens} tokens)")
-                logger.info(f"{_logpfx} API Call Success. Tokens used: {usage}")
-                return {"success": True, "content": content, "usage": usage}
-
-            elif response.status_code >= 500:
-                logger.warning(f"{_logpfx} API Error {response.status_code}. 재시도 대기 {retry_delay}s...")
-                if _sleep_interruptible(retry_delay, cancel_event):
-                    return {"success": False, "error": "취소됨", "cancelled": True}
-                retry_delay *= 2
-                continue
-            else:
-                error_msg = f"API Error {response.status_code}: {response.text[:200]}"
-                logger.info(
-                    f"{_logpfx} [Detail/{provider_info.name}] ❌ 실패 ({elapsed:.0f}초): API Error {response.status_code}"
-                )
-                return {"success": False, "error": error_msg}
-
-        except (requests.exceptions.Timeout, requests.exceptions.ConnectionError) as e:
-            logger.warning(f"{_logpfx} Network Error: {e}. 재시도 대기 {retry_delay}s...")
-            if _sleep_interruptible(retry_delay, cancel_event):
-                return {"success": False, "error": "취소됨", "cancelled": True}
-            retry_delay *= 2
-            continue
-        except Exception as e:
-            logger.exception(f"{_logpfx} 상세 분석 API 호출 중 예외 발생")
-            elapsed = time.time() - request_start if request_start else 0
-            logger.info(
-                f"{_logpfx} [Detail/{provider_info.name}] ❌ 예외 ({elapsed:.0f}초): {type(e).__name__}: {e}"
-            )
-            return {"success": False, "error": str(e)}
-
-    return {"success": False, "error": f"{max_retries}회 재시도 후 실패"}
+    merged = _merge_chunked_detail_html(chunk_htmls, room_name, date_str)
+    merged = ensure_all_raw_urls_in_html(merged, text)
+    merged = auto_link_topics_in_html(merged, text)
+    merged = sanitize_heading_tags(merged)
+    logger.info(
+        f"{_logpfx} [Detail/{provider_info.name}] ✅ {len(chunks)}개 구간 병합 완료 (총 {combined_tokens} tokens)"
+    )
+    return {"success": True, "content": merged, "usage": {"total_tokens": combined_tokens}}

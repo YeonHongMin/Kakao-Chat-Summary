@@ -3,6 +3,39 @@
 형식: [Semantic Versioning](https://semver.org/)에 가깝게 **주.부.패치**로 표기합니다.  
 이전 버전의 상세 히스토리는 `README.md`의 “변경 이력” 절과 `docs/06-tasks.md`를 참고하세요.
 
+## [2.9.25] — 2026-12-06
+
+### 병렬 상세 분석 4레인 전면 개방 및 하단 상태바 가림 수정
+
+- 🚀 **같은 제공자 동시 호출 상한 2건 → 4건 상향**: `LLMProvider.max_concurrency` 및 제공자별 세마포어 상한을 `2`에서 `4`로 상향하고, `Ctrl+Shift+G` 다이얼로그의 기본 레인 수(`4`) 및 안내 문구(`같은 제공자는 동시 4건 상한`)를 갱신하여 단일 제공자만 선택해도 4레인이 동시에 실행되도록 개선
+- 🎨 **병렬 실행 중 하단 상태바 정보 가림 수정**:
+  - `ElidedLabel` 도입 + 스트레치(`1`) 배치로 긴 4레인 상태 문구가 우측 프로그레스바·취소(`❌`) 버튼이나 완료 일수 카운트를 밀어내거나 가리지 않도록 개선 (마우스 오버 시 전체 문구 툴팁 표시)
+  - 단일 모델 실행 시 긴 모델명 4회 반복 표기를 없애고 `4레인(CmdCode) [12/980일] | 방A 10-22 · 방B 10-22 · ...` 형식으로 진행 일수를 맨 앞에 배치해 가독성 대폭 개선
+  - `QStatusBar` 고정 높이(`32px`)/최대 높이(`28px`) 제한 및 우측 리사이즈 그립(`SizeGrip`)을 해제하여 상하 글자 잘림과 우측 버튼 겹침 해소
+- 🛠️ **`start_background.ps1` 영문화**: Windows PowerShell 5.1(`cp949`) 실행 시 한글 깨짐 방지를 위해 런처 스크립트 출력을 순수 ASCII 영문으로 정비
+
+### 버전 표시
+
+- `app.py`, About 다이얼로그, `start_background.ps1` → `2.9.25`
+
+---
+
+## [2.9.24] — 2026-12-05
+
+### 상세 분석 출력 잘림·URL 누락 근본 해결, 깨진 제목 태그 보정 및 CommandCode 추가
+
+- 🚀 **MiniMax-M3 출력 한도 상향 & 추론 제어**: `MINIMAX_MAX_TOKENS` 기본값을 `32,768 → 131,072`(128K)로 상향하고 `reasoning_effort="low"` 기본 적용 (추론 토큰 폭주로 본문 및 URL 모음이 절단되던 현상 해소)
+- 🆕 **CommandCode (`deepseek/deepseek-v4.1-flash`) 제공자 추가**: `LLM_PROVIDERS["commandcode"]` 추가 (`https://api.commandcode.ai/provider/v1/chat/completions`, 1M 컨텍스트, 기본 출력 한도 `131,072`, `reasoning_effort="none"`, `COMMANDCODE_API_KEY`)
+- 🔄 **출력 잘림 자동 이어쓰기(Continuation) & 대용량 분할 요약**: `finish_reason == "length"` 발생 시 끊긴 블록 경계를 정리하고 잘린 지점부터 최대 3회 자동 이어쓰기 수행. 단일 패스 임계값 초과 초대용량 대화는 줄 경계 기준으로 자동 시간순 분할 요약 후 토픽 번호 재정렬·섹션 통합 병합
+- 🔗 **원본 대화(`_full.md`) 기반 URL 100% 무손실 보강**: 상세 분석 HTML 생성 시(`ensure_all_raw_urls_in_html`) 및 URL 동기화 시(`extract_room_urls_parallel`) 원본 대화의 모든 URL과 발언자/전후 맥락을 대조해 누락된 URL을 100% 자동 보충
+- 🐛 **날짜별 상세 분석 큰 글씨 깨짐 수정 (`sanitize_heading_tags`)**: LLM이 `<h2>...</h>`, `</hp>`, 미닫힘 `<h1~6>` 등 잘못된 닫힘 태그를 출력해도 저장 시와 `QTextBrowser` 렌더링 시 모두 정상 `</hN>`으로 자동 교정
+
+### 버전 표시
+
+- `app.py`, About 다이얼로그, `start_background.ps1` → `2.9.24`
+
+---
+
 ## [2.9.23] — 2026-11-20
 
 ### `.env.local` 미설정 시 정상 기동 및 초기 설정 안내 알림

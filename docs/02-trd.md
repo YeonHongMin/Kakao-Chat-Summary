@@ -1,6 +1,6 @@
 # 02. Technical Requirements Document (TRD)
 
-## 1. 시스템 아키텍처 (v2.9.21)
+## 1. 시스템 아키텍처 (v2.9.26)
 
 ```
 ┌─────────────────────────────────────────────────────────────────────┐
@@ -59,12 +59,13 @@ sys.exit(app.exec())
 ### 2.2 ui/main_window.py
 **역할**: 메인 GUI 윈도우
 
-**주요 클래스** (v2.9.21 기준):
+**주요 클래스** (v2.9.26 기준):
 | 클래스 | 설명 |
 |--------|------|
-| `MainWindow` | 메인 윈도우 (탭, 메뉴, 상태바). 기동 시 `_load_rooms()` QTimer 지연 |
+| `MainWindow` | 메인 윈도우 (탭, 메뉴, 상태바). 기동 시 `_load_rooms()` 및 `_check_initial_env_setup()`(v2.9.23) QTimer 지연 |
+| `ElidedLabel` | 가용 너비 초과 시 말줄임(`…`) 처리 및 전체 텍스트 툴팁 제공 QLabel (상태바·경로 표시, v2.9.25) |
 | `CenterAlignComboBoxStyle` | 콤보박스 버튼/드롭다운 텍스트 가운데 정렬 QProxyStyle (v2.9.14) |
-| `FileUploadWorker` | 파일 업로드 백그라운드 처리 |
+| `FileUploadWorker` | 파일 업로드 백그라운드 처리 (`done` 시그널 분리, 범위 1회 벌크 DB 저장, v2.9.22) |
 | `RoomListLoadWorker` | 채팅방 목록 + 메시지 수 비동기 로드 (대용량 DB 프리징 방지, % 진행률, v2.9.14) |
 | `UrlLoadWorker` | URL 탭 DB·파일 로드 (UI 스레드 비블로킹, v2.9.10) |
 | `RoomStatsWorker` | 채팅방 통계 비동기 조회 — 방 전환 시 대용량 집계의 UI 블로킹 방지, `_room_cache` 저장 (v2.9.20) |
@@ -73,15 +74,17 @@ sys.exit(app.exec())
 | `DetailSummaryWorker` | 단일 날짜 상세 분석 생성 (QThread, `cancel_event` 지원) |
 | `DetailBatchWorker` | 다중 날짜 상세 분석 일괄 생성 (QThread, `cancel_event` 지원) |
 | `AllRoomsDetailWorker` | 전체 채팅방 상세 분석 일괄 생성 (순차, 레거시 — QThread, `cancel_event` 지원, 요약 순서 정렬 v2.9.14) |
-| `ParallelAllRoomsDetailWorker` | 전체 채팅방 상세 분석 병렬 생성 (레인 1~4, 다중 LLM 라운드로빈, 제공자별 세마포어, 코디네이터 단독 DB 쓰기, v2.9.16) |
-| `AllRoomsUrlSyncWorker` | 전체 채팅방 URL 동기화 (QThread, 멀티스레드 병렬 HTML 파싱 v2.9.15) |
-| `BackupWorker` | 전체/채팅방 백업 (진행률·취소, v2.9.11) |
+| `AllRoomsScanWorker` | 전체 채팅방 상세 분석 다이얼로그 오픈 전 방별 미완료 날짜 32스레드 병렬 `os.scandir` 비동기 집계 (UI 프리징 제거 + 상태바 `기동 중` 진행률 표시, v2.9.26) |
+| `ParallelAllRoomsDetailWorker` | 전체 채팅방 상세 분석 병렬 생성 (레인 1~4 기본 4, 다중 LLM 라운드로빈, 제공자별 동시 4건 세마포어, `precomputed_dates`로 재스캔 생략, 코디네이터 단독 DB 쓰기, v2.9.16/v2.9.25/v2.9.26) |
+| `AllRoomsUrlSyncWorker` | 전체 채팅방 URL 동기화 (QThread, 멀티스레드 병렬 HTML+원본 `_full.md` 보강 파싱 v2.9.15/v2.9.24) |
+| `BackupWorker` | 전체/채팅방 고속 아카이브 백업 (`files_archive.zip`, 진행률·즉시 취소, v2.9.11/v2.9.26) |
 | `RecoveryWorker` | DB 복구 백그라운드 처리 |
 | `CreateRoomDialog` | 채팅방 생성 다이얼로그 |
-| `UploadFileDialog` | 파일 업로드 다이얼로그 |
+| `UploadFileDialog` | 개별 파일 업로드 다이얼로그 |
+| `BatchUploadDialog` | 전체 채팅방 일괄 파일 업로드 다이얼로그 (`upload/` 최신 파일 한글 자모 유사도 1:1 자동 매칭 + 개별 수정, `Ctrl+Shift+O`, v2.9.26) |
 | `DetailSummaryOptionsDialog` | 상세 분석 옵션 다이얼로그 (Ctrl+G) |
 | `SummaryProgressDialog` | 요약 진행률 다이얼로그 (레거시, 보존) |
-| `SummaryProgressWidget` | 상태바 내장 비모달 프로그레스 위젯 (v2.9.2: HBox 레이아웃) |
+| `SummaryProgressWidget` | 상태바 내장 비모달 프로그레스 위젯 (`ElidedLabel` 적용, v2.9.2/v2.9.25) |
 | `DashboardCard` | 대시보드 통계 카드 (컴팩트, update_card 메서드) |
 | `SettingsDialog` | 설정 다이얼로그 (LLM 제공자·API 키 → `.env.local` 영구 저장) |
 
@@ -108,7 +111,7 @@ sys.exit(app.exec())
 | `get_room_by_name(name)` | 이름으로 채팅방 조회 |
 | `get_room_stats(room_id)` | 채팅방 통계 조회 (COUNT/DISTINCT/MIN/MAX 단일 집계 쿼리, v2.9.20) |
 | `delete_room(room_id)` | 채팅방 삭제 |
-| `add_messages(room_id, messages, batch_size=500)` | 메시지 일괄 추가 (중복 체크) |
+| `add_messages(room_id, messages, batch_size=5000)` | 메시지 일괄 추가 (날짜 범위 1회 `SELECT` + 메모리 중복 필터링 + SQLite 벌크 `INSERT OR IGNORE` 단일 트랜잭션, v2.9.22) |
 | `get_messages_by_room(room_id, start_date, end_date)` | 메시지 조회 |
 | `get_message_count_by_date(room_id, target_date)` | 날짜별 메시지 수 |
 | `add_summary(room_id, summary_date, summary_type, content, llm_provider)` | 요약 저장 |
@@ -148,51 +151,56 @@ sys.exit(app.exec())
 | 메서드 | 설명 |
 |--------|------|
 | `save_daily_original(room, date, messages)` | 원본 대화 저장 |
-| `save_daily_summary(room, date, content, llm_provider)` | 요약 저장 |
+| `save_daily_original_with_stats(room, date, messages)` | 원본 대화 병합 저장 + 변경 전/후 MD5 해시·메시지 수 1회 읽기로 반환 (NFS 반복 읽기 제거, v2.9.22) |
+| `save_detail_summary(room, date, html_content)` | 상세 분석 HTML 저장 (`data/detail_summary/`) |
 | `load_daily_original(room, date)` | 원본 대화 로드 |
-| `load_daily_summary(room, date)` | 요약 로드 |
+| `load_detail_summary(room, date)` | 상세 분석 HTML 로드 |
 | `get_available_dates(room)` | 원본 존재 날짜 목록 |
-| `get_summarized_dates(room)` | 요약 존재 날짜 목록 |
-| `get_dates_needing_summary(room)` | 요약 필요 날짜 (신규/업데이트) |
-| `get_original_file_size(room, date)` | 원본 파일 크기 (바이트) |
-| `invalidate_summary_if_file_changed(room, date, old_size, new_size)` | 파일 크기 변경 시 요약 무효화 |
+| `get_summarized_dates(room)` | 상세 분석 완료 날짜 목록 |
+| `get_dates_needing_summary(room)` | 상세 분석 필요 날짜 (신규/업데이트) |
+| `invalidate_summary_if_content_changed(room, date, old_hash, new_hash, ...)` | MD5 메시지 해시 변경 시 상세 분석 HTML `.bak` 백업 무효화 (v2.5.1/v2.8.1) |
 | `get_all_rooms()` | 모든 채팅방 목록 (디렉터리 스캔) |
-| `create_full_backup(progress_callback=None, cancel_check=None)` | 전체 백업 (파일 단위 진행률, v2.9.11) |
+| `create_full_backup(progress_callback=None, cancel_check=None)` | 전체 백업 (`os.scandir` 16스레드 스캔 + DB 4MB 스트림 복사 + 24스레드 병렬 읽기 → 단일 `files_archive.zip` 저장, v2.9.26) |
 | `get_backup_list(calculate_size=False)` | 백업 목록 조회 (기본 크기 계산 생략 — NFS 지연 방지, v2.9.14) |
-| `backup_room(room, progress_callback=None, cancel_check=None)` | 개별 채팅방 백업 (v2.9.11 진행률) |
-| `get_rooms_in_backup(backup_path)` | 백업 내 채팅방 목록 (`detail_summary` 포함, v2.9.11) |
-| `restore_from_backup(backup_path, room=None)` | 백업에서 복원 (전체 복원 시 WAL/SHM 세트 교체, v2.9.11) |
+| `backup_room(room, progress_callback=None, cancel_check=None)` | 개별 채팅방 백업 (단일 `files_archive.zip` 고속 백업, v2.9.26) |
+| `get_rooms_in_backup(backup_path)` | 백업 내 채팅방 목록 (`files_archive.zip` 및 레거시 폴더 백업 모두 지원, v2.9.26) |
+| `restore_from_backup(backup_path, room=None)` | 백업에서 복원 (`files_archive.zip` 및 레거시 폴더 백업 100% 호환, 전체 복원 시 WAL/SHM 세트 교체, v2.9.26) |
 
 ---
 
 ### 2.6 full_config.py
 **역할**: 전역 설정 및 다중 LLM 제공자 관리
 
-**LLM 제공자 설정**:
+**LLM 제공자 설정 (`LLMProvider.max_concurrency = 4`)**:
 | Provider | API URL | Model | 환경변수 |
 |----------|---------|-------|----------|
-| glm | .../api/coding/paas/v4/chat/completions | glm-5.2 | ZAI (1M ctx, 입력 1450848 chars) |
+| glm | .../api/coding/paas/v4/chat/completions | glm-5.2 | ZAI_API_KEY (1M ctx) |
 | chatgpt | .../v1/chat/completions | gpt-4o-mini | OPENAI_API_KEY |
-| minimax | .../v1/chat/completions | MiniMax-M3 (**기본**) | MINIMAX_API_KEY |
+| minimax | .../v1/chat/completions | MiniMax-M3 (**기본**) | MINIMAX_API_KEY (출력 131K, `reasoning_effort="low"`) |
+| deepseek | .../v1/chat/completions | deepseek-v4-flash | DEEPSEEK_API_KEY (1M ctx, 출력 131K) |
+| commandcode | api.commandcode.ai/provider/v1/chat/completions | deepseek/deepseek-v4.1-flash | COMMANDCODE_API_KEY (1M ctx, 출력 131K, v2.9.24) |
+| opencode-go | opencode.ai/inference/go/openai/v1/chat/completions | deepseek-v4.1-flash | OPENCODE_API_KEY (1M ctx, 출력 131K, `x-opencode-session`, v2.9.26) |
 | perplexity | .../chat/completions | sonar | PERPLEXITY_API_KEY |
 | grok | .../v1/chat/completions | grok-4-1-fast-non-reasoning | XAI_API_KEY |
 | qwen-or | openrouter.ai | (OPENROUTER_MODEL) | OPENROUTER_API_KEY |
 | qwen-kilo | kilo.ai gateway | (KILO_MODEL) | KILO_API_KEY |
-| mimo | token-plan-sgp.xiaomimimo.com (tp-) / api.xiaomimimo.com (sk-) | mimo-v2.5-pro | MIMO (1M ctx) |
+| mimo | token-plan-sgp.xiaomimimo.com (tp-) / api.xiaomimimo.com (sk-) | mimo-v2.5-pro | MIMO_API_KEY (1M ctx) |
 | ollama | (OLLAMA_BASE_URL) | (OLLAMA_MODEL) | (없음) |
 
-**Config 주요 메서드** (v2.9.8):
+**Config 주요 메서드** (v2.9.8 / v2.9.23):
+- `has_any_api_key()` — 유효한 클라우드 LLM API 키가 1개 이상 설정되었는지 확인 (초기 설정 온보딩용, v2.9.23)
 - `save_provider_to_env(provider)` — `LLM_PROVIDER`를 `.env.local`에 저장
 - `save_api_key_to_env(api_key, provider)` — API 키 저장 (빈 값이면 파일 미갱신)
 - `_input_chars_from_context(context_tokens, reserved_output_tokens)` — 입력 chars 상한 계산
 
-**입력 컨텍스트 기본값** (v2.9.8, `(context − max_tokens) × 1.5` chars):
+**입력 컨텍스트 기본값** (`(context − max_tokens) × 1.5` chars):
 
 | Provider | Context | max_tokens | max_input_chars |
 |----------|---------|------------|-----------------|
 | glm | 1M | 32768 | 1450848 |
 | chatgpt | 128K | 16384 | 167424 |
-| minimax | 512K | 32768 | 718848 |
+| minimax | 512K | 131072 | 571392 |
+| deepseek / commandcode / opencode-go | 1M | 131072 | 1303392 |
 | perplexity | 128K | 16000 | 168000 |
 | mimo | 1M | 32768 | 1450848 |
 | grok / qwen-or / qwen-kilo / ollama | 2M / — | — | 0 (무제한) |
@@ -228,8 +236,10 @@ sys.exit(app.exec())
 | 함수 | 설명 |
 |------|------|
 | `generate_detail_prompt` | 같은 주제만 묶는 토픽 규칙 + 본문 `<li>` 링크 필수 규칙이 포함된 프롬프트 생성 (v2.9.17) |
+| `sanitize_heading_tags` | `<h2>...</h>`, `</hp>`, 미닫힘 `<h1~6>` 태그 자동 정규화 (`QTextBrowser` 큰 글씨 번짐 방지, v2.9.24) |
 | `auto_link_topics_in_html` | URL 카드/원본 대화의 레포명·도메인 키워드로 본문 `<li>`에 누락된 🔗 보정 (v2.9.17) |
-| `call_detail_llm` | LLM 호출. 성공 시 `strip_reasoning` → `clean_foreign_chars` → `auto_link_topics_in_html` → 검증 |
+| `ensure_all_raw_urls_in_html` | 원본 대화(`_full.md`)의 모든 URL을 전수 대조하여 LLM 출력에서 누락된 URL 카드를 100% 자동 보충 (v2.9.24) |
+| `call_detail_llm` | LLM 호출 (`x-opencode-session` 지원, `finish_reason=="length"` 최대 3회 자동 이어쓰기, `>240K chars` 시간순 분할 요약·병합, 후처리 및 검증, v2.9.24/v2.9.26) |
 | `wrap_detail_html` | 다크 테마 HTML 래핑 |
 
 ---
@@ -256,7 +266,8 @@ python src/import_to_db.py <파일 또는 디렉터리> [--stats] [--daily]
 |------|------|
 | `extract_urls_from_text(text)` | 텍스트에서 URL 추출 |
 | `extract_urls_from_html(html_text)` | 상세 분석 HTML의 `url-card`·`<a href>`에서 URL+설명 추출 (v2.9.0) |
-| `extract_room_urls_parallel(storage, room, max_workers=10, ...)` | 채팅방 상세 HTML 전체를 `ThreadPoolExecutor`로 병렬 로드·추출 — NFS RTT 병목 해소 (v2.9.15) |
+| `extract_urls_from_original_text(text)` | 원본 대화(`_full.md`)에서 공유 URL + 주변 발화 문맥 추출 (v2.9.24) |
+| `extract_room_urls_parallel(storage, room, max_workers=10, ...)` | 채팅방 상세 HTML + 원본 `_full.md`를 `ThreadPoolExecutor`로 병렬 로드·추출하여 URL 누락 0% 보장 (v2.9.15/v2.9.24) |
 | `merge_urls_by_date(urls_by_date, start_date=None)` | 동일 URL은 최신 날짜 설명만 유지 (v2.9.9) |
 | `extract_url_with_description(line)` | 단일 라인에서 URL+설명 추출 |
 | `normalize_url(url)` | URL 정규화 (특수문자, fragment 제거) |
@@ -307,26 +318,26 @@ python src/import_to_db.py <파일 또는 디렉터리> [--stats] [--daily]
 [FileStorage.save_detail_summary] → data/detail_summary/ 저장
 ```
 
-### 3.2.1 병렬 상세 분석 흐름 (v2.9.16)
+### 3.2.1 병렬 상세 분석 흐름 (v2.9.16 / v2.9.25)
 ```
-[Ctrl+Shift+G: 모델 복수 체크 + 레인 수 선택] → [ParallelAllRoomsDetailWorker (코디네이터)]
+[Ctrl+Shift+G: 모델 복수 체크 + 레인 수 선택(기본 4)] → [ParallelAllRoomsDetailWorker (코디네이터)]
        │
        ├─ 레인 1~4 (ThreadPoolExecutor): 방 단위 병렬
-       │    └─ LLM 호출 (제공자별 세마포어, 동시 2건 상한) → HTML 파일 저장만
+       │    └─ LLM 호출 (제공자별 세마포어, 동시 4건 상한) → HTML 파일 저장만
        │
        └─ 코디네이터 (단독 DB 쓰기자):
             방 완료 이벤트 수신 → 방별 URL 동기화 (clear_urls_by_room → add_urls_batch, 직렬)
 ```
 
-### 3.3 백업 흐름 (v2.9.11)
+### 3.3 백업 흐름 (v2.9.11 / v2.9.26)
 ```
 [전체 백업 / 채팅방 백업] → [_busy_guard]
        │
        ▼
-[BackupWorker] → 파일 목록 집계 → 파일 단위 복사 (진행률 시그널)
+[BackupWorker] → os.scandir 16스레드 스캔 → DB 4MB 스트림 복사 + 24스레드 병렬 읽기 → 단일 files_archive.zip 스트리밍 저장
        │
        ▼
-[취소 시] 부분 백업 디렉터리 삭제  /  [완료] data/backup/<timestamp>/
+[취소 시] 단일 아카이브 파일 즉시 정리 (<0.1초)  /  [완료] data/backup/<timestamp>/
 ```
 
 ### 3.4 CLI 스크립트 (제거됨, v2.9.0)
@@ -339,8 +350,8 @@ python src/import_to_db.py <파일 또는 디렉터리> [--stats] [--daily]
 | 에러 유형 | 처리 방식 |
 |-----------|-----------|
 | 파일 없음 | 경고 다이얼로그 |
-| API 키 없음 | 설정 안내 메시지 |
-| API 타임아웃 | 로그 기록, 다음 날짜 진행 |
+| `.env.local` / API 키 없음 | 기동 차단 없이 정상 실행 후 `[⚙️ 지금 설정하기]` 팝업으로 `SettingsDialog` 즉시 연동 (v2.9.23) |
+| API 타임아웃 / 출력 잘림 | `finish_reason=="length"` 시 최대 3회 자동 이어쓰기(Continuation), 타임아웃 시 재시도 및 로그 기록 (v2.9.24) |
 | 불완전 LLM 응답 | 저장 거부, 경고 메시지 |
 | DB 손상 | 복구 기능 제공 |
 

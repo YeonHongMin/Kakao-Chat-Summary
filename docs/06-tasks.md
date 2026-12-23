@@ -98,6 +98,30 @@
 
 ## 4. 버전 히스토리
 
+### v2.9.26 (2026-12-24)
+- **전체 채팅방 일괄 업로드 (`BatchUploadDialog`, `Ctrl+Shift+O`)**: `도구 → 📤 일괄 업로드...` 추가. 전체 채팅방 목록과 `upload/` 폴더 내 최신 대화 파일을 한글 자모 분해 유사도 + 기호 정규화로 1:1 자동 매칭하고, 행별 파일 수동 변경/해제 및 완료 후 스크롤 결과 팝업 지원
+- **OpenCode Go (`opencode-go`) 추가**: `https://opencode.ai/inference/go/openai/v1/chat/completions`, 기본 모델 `deepseek-v4.1-flash` (1M 컨텍스트, 출력 131,072, `reasoning_effort="low"`, `OPENCODE_API_KEY`, 공식 `x-opencode-session` 및 앱 `User-Agent` 헤더 적용)
+- **전체 채팅방 상세 분석(`Ctrl+Shift+G`) 기동 멈춤 해소**: `AllRoomsScanWorker` + `FileStorage.scan_all_rooms_date_status()`(32스레드 병렬 `os.scandir`) 도입으로 16초 UI 멈춤을 0초(비동기 2~3초 + 하단 상태바 `기동 중` 진행률 표시)로 개선하고 `precomputed_dates` 전달로 워커 시작 시 중복 스캔 제거
+- **아카이브 기반 고속 백업·즉시 취소 (`FileStorage`)**: `os.scandir` 16스레드 병렬 스캔 + DB 4MB 스트림 복사 + 소형 파일 24스레드 병렬 읽기 → 단일 `files_archive.zip`(`compresslevel=1`) 스트리밍 저장으로 NAS 백업 시간을 35~40분 → 약 1분대로 단축하고 취소 시 0.1초 즉시 정리 (기존 폴더형 백업 조회·복원 100% 하위 호환)
+
+### v2.9.25 (2026-12-06)
+- **병렬 4레인 전면 개방**: `LLMProvider.max_concurrency`를 `2 → 4`로 상향하고 기본 레인을 `4`로 설정하여 단일 모델 선택 시에도 4레인 동시 실행 지원
+- **하단 상태바 병렬 정보 가림 수정**: `ElidedLabel` 도입, 완료 일수 전면 배치(`4레인(CmdCode) [N/M일] | ...`), `QStatusBar` 최소 높이 `36px` 및 리사이즈 그립 비활성화
+- **`start_background.ps1` 순수 ASCII 영문화**: Windows PowerShell 5.1(`cp949`) 한글 깨짐 방지
+
+### v2.9.24 (2026-12-05)
+- **출력 잘림 근본 해결**: MiniMax 출력 한도 `32,768 → 131,072` 상향 및 `reasoning_effort="low"` 적용, `finish_reason=="length"` 시 최대 3회 자동 이어쓰기(Continuation), 초대용량 대화(`>240K chars`) 시간순 분할 요약·병합
+- **CommandCode (`deepseek/deepseek-v4.1-flash`, 1M) 추가**: `LLM_PROVIDERS["commandcode"]` (`COMMANDCODE_API_KEY`, 출력 131,072)
+- **원본 대화 URL 100% 무손실 보강**: 생성 시(`ensure_all_raw_urls_in_html`) 및 URL 병렬 동기화 시 원본 `_full.md` 폴백 보강
+- **깨진 헤딩 태그 보정 (`sanitize_heading_tags`)**: `<h2>...</h>`, `</hp>`, 미닫힘 `<h1~6>` 자동 정규화
+
+### v2.9.23 (2026-11-20)
+- **`.env.local` 미설정 시 정상 기동 및 설정 안내**: `.env.local` 부재/복사 실패 시에도 기동 중단 없이 실행하고, API 키 미설정 시 `[⚙️ 지금 설정하기]` 팝업(`_check_initial_env_setup`) 및 상세 분석 진입 가드(`_ensure_api_key_or_prompt_settings`)로 설정 창 연동
+
+### v2.9.22 (2026-11-20)
+- **파일 업로드 고속화**: `Database.add_messages()`를 대상 날짜 범위 1회 `SELECT` + 메모리 중복 필터링 + SQLite 벌크 `INSERT OR IGNORE` 단일 트랜잭션으로 개편, `FileStorage.save_daily_original_with_stats()`로 날짜당 5회 반복 읽기를 1회로 통합
+- **하단 상태바 영구 숨김 버그 수정**: `_hide_status_progress()` 내 `self._statusbar_container.show()` 복원 및 `FileUploadWorker.done` 시그널 분리
+
 ### v2.9.21 (2026-10-20)
 - **업로드 완료 행 수정**: `_refresh_room_in_cache`의 COUNT 쿼리를 `RoomRefreshWorker`로 이동 — 업로드마다 UI 멈춤 해소. 시작/완료 경로 `get_room_by_id`를 캐시 조회로 전환
 - **방 선택 강탈 수정**: 업로드 중 다른 방 이동 시 완료 후 이전 방으로 강제 복귀하던 것을 `current_room_id == last_room_id` 가드로 해소

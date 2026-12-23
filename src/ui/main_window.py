@@ -16,7 +16,8 @@ from PySide6.QtWidgets import (
     QFormLayout, QDialogButtonBox, QGroupBox, QGridLayout, QApplication,
     QLineEdit, QRadioButton, QButtonGroup, QCheckBox, QProgressDialog,
     QTabWidget, QDateEdit, QCalendarWidget, QSystemTrayIcon, QStyle,
-    QProxyStyle, QStyledItemDelegate
+    QProxyStyle, QStyledItemDelegate, QTableWidget, QTableWidgetItem,
+    QHeaderView, QAbstractItemView
 )
 from html import escape as html_escape
 
@@ -216,6 +217,7 @@ class FileUploadWorker(QThread):
         except Exception as e:
             self.done.emit(False, f"❌ 오류: {str(e)}", -1)
         finally:
+            storage._fg_scan_active = False
             if worker_db is not None:
                 worker_db.engine.dispose()
     
@@ -907,6 +909,88 @@ class AllRoomsDetailWorker(QThread):
             self.finished.emit(False, f"오류: {str(e)}")
 
 
+class AllRoomsScanWorker(QThread):
+    """전체 채팅방 상세 분석 다이얼로그 오픈 전, 방별 분석 필요 현황을 비동기 병렬 스캔하는 워커."""
+    progress = Signal(int, str)
+    done = Signal(bool, object, str)
+
+    def __init__(self, cached_db_map: Optional[Dict[str, tuple]] = None):
+        super().__init__()
+        self.cached_db_map = cached_db_map
+        self._cancel_event = threading.Event()
+
+    def cancel(self):
+        self._cancel_event.set()
+
+    def run(self):
+        worker_db = None
+        storage = get_storage()
+        storage._fg_scan_active = True
+        try:
+            if self.cached_db_map is not None:
+                db_rooms_map = dict(self.cached_db_map)
+            else:
+                self.progress.emit(3, "🔍 전체 채팅방 기동 중... DB 목록 확인 중")
+                from db.database import Database
+                worker_db = Database()
+                db_rooms_map = {
+                    r.name: (r.id, 0, r.last_sync_at)
+                    for r in worker_db.get_all_rooms()
+                }
+
+            if self._cancel_event.is_set():
+                self.done.emit(False, None, "cancelled")
+                return
+
+            def _on_prog(cur: int, tot: int, rn: str):
+                pct = min(99, max(5, int(cur * 100 / max(1, tot))))
+                self.progress.emit(pct, f"🔍 전체 채팅방 현황 기동 중... [{cur}/{tot}] {rn}")
+
+            status_map = storage.scan_all_rooms_date_status(
+                extra_room_names=list(db_rooms_map.keys()),
+                progress_callback=_on_prog,
+                cancel_check=self._cancel_event.is_set,
+                max_workers=12,
+            )
+
+            if self._cancel_event.is_set():
+                self.done.emit(False, None, "cancelled")
+                return
+
+            all_room_names = sorted(status_map.keys())
+            room_info = []
+            missing_dates_map: Dict[str, List[str]] = {}
+            total_needed = 0
+
+            for room_name in all_room_names:
+                room_id, msg_cnt, last_sync = db_rooms_map.get(room_name, (0, 0, None))
+                avail_cnt, missing_dates = status_map[room_name]
+                needing = len(missing_dates)
+                room_info.append((room_id, room_name, avail_cnt, needing, msg_cnt, last_sync))
+                missing_dates_map[room_name] = missing_dates
+                total_needed += needing
+
+            self.done.emit(
+                True,
+                {
+                    "all_room_names": all_room_names,
+                    "room_info": room_info,
+                    "total_needed": total_needed,
+                    "missing_dates_map": missing_dates_map,
+                },
+                "",
+            )
+        except Exception as e:
+            self.done.emit(False, None, str(e))
+        finally:
+            storage._fg_scan_active = False
+            if worker_db is not None:
+                try:
+                    worker_db.engine.dispose()
+                except Exception:
+                    pass
+
+
 class ParallelAllRoomsDetailWorker(QThread):
     """전체 채팅방 상세 분석 병렬 생성 워커 (v2.9.16).
 
@@ -921,6 +1005,7 @@ class ParallelAllRoomsDetailWorker(QThread):
 
     _SHORT_LLM_NAMES = {
         "commandcode": "CmdCode",
+        "opencode-go": "OCGo",
         "minimax": "MiniMax",
         "deepseek": "DeepSeek",
         "glm": "GLM",
@@ -933,17 +1018,25 @@ class ParallelAllRoomsDetailWorker(QThread):
         "ollama": "Ollama",
     }
 
-    def __init__(self, rooms: list, llm_providers: list, max_lanes: int = 4):
+    def __init__(
+        self,
+        rooms: list,
+        llm_providers: list,
+        max_lanes: int = 4,
+        precomputed_dates: Optional[Dict[str, List[str]]] = None,
+    ):
         """
         Args:
             rooms: [(room_id, room_name), ...] 리스트 (정렬된 순서)
             llm_providers: 사용할 LLM 제공자 키 리스트 (라운드로빈 배정)
             max_lanes: 동시 실행 레인 수 (1~4)
+            precomputed_dates: {room_name: [date_str, ...]} 사전 스캔된 미완료 날짜 맵 (재스캔 생략)
         """
         super().__init__()
         self.rooms = rooms
         self.llm_providers = llm_providers or ["minimax"]
         self.max_lanes = max(1, min(int(max_lanes), 4))
+        self.precomputed_dates = precomputed_dates
         self.storage = get_storage()
         self._cancel_event = threading.Event()
         self._status_lock = threading.Lock()
@@ -1043,23 +1136,26 @@ class ParallelAllRoomsDetailWorker(QThread):
             from concurrent.futures import ThreadPoolExecutor, as_completed
             from full_config import LLM_PROVIDERS
 
-            # 1) 방별 필요 날짜 수집 및 전체 작업량 계산
+            # 1) 방별 필요 날짜 수집 및 전체 작업량 계산 (사전 스캔 결과가 있으면 즉시 사용)
             room_tasks_raw = []  # (room_id, room_name, dates_needing)
             total_skip = 0
             skipped_rooms = []
             for room_id, room_name in self.rooms:
                 if self._cancel_event.is_set():
                     break
-                available = self.storage.get_available_dates(room_name)
-                dates_needing = [
-                    d for d in available
-                    if not self.storage.has_detail_summary(room_name, d)
-                ]
+                if self.precomputed_dates is not None and room_name in self.precomputed_dates:
+                    dates_needing = list(self.precomputed_dates[room_name])
+                    avail_len = len(dates_needing)
+                else:
+                    available = self.storage.get_available_dates(room_name)
+                    done_set = set(self.storage.get_summarized_dates(room_name))
+                    dates_needing = [d for d in available if d not in done_set]
+                    avail_len = len(available)
                 if dates_needing:
                     room_tasks_raw.append((room_id, room_name, dates_needing))
                     self._total_dates += len(dates_needing)
                 else:
-                    total_skip += len(available)
+                    total_skip += avail_len
                     skipped_rooms.append(room_name)
 
             if not room_tasks_raw:
@@ -1775,6 +1871,530 @@ class UploadFileDialog(QDialog):
             self.upload_btn.setEnabled(True)
 
 
+# ==================== 일괄 업로드 자동 매칭 & 다이얼로그 (v2.9.26) ====================
+
+_HANGUL_CHOSUNG = (
+    "ㄱ", "ㄲ", "ㄴ", "ㄷ", "ㄸ", "ㄹ", "ㅁ", "ㅂ", "ㅃ", "ㅅ",
+    "ㅆ", "ㅇ", "ㅈ", "ㅉ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ",
+)
+_HANGUL_JUNGSUNG = (
+    "ㅏ", "ㅐ", "ㅑ", "ㅒ", "ㅓ", "ㅔ", "ㅕ", "ㅖ", "ㅗ", "ㅘ", "ㅙ",
+    "ㅚ", "ㅛ", "ㅜ", "ㅝ", "ㅞ", "ㅟ", "ㅠ", "ㅡ", "ㅢ", "ㅣ",
+)
+_HANGUL_JONGSUNG = (
+    "", "ㄱ", "ㄲ", "ㄳ", "ㄴ", "ㄵ", "ㄶ", "ㄷ", "ㄹ", "ㄺ", "ㄻ",
+    "ㄼ", "ㄽ", "ㄾ", "ㄿ", "ㅀ", "ㅁ", "ㅂ", "ㅄ", "ㅅ", "ㅆ", "ㅇ",
+    "ㅈ", "ㅊ", "ㅋ", "ㅌ", "ㅍ", "ㅎ",
+)
+
+
+def _decompose_hangul_jamo(text: str) -> str:
+    """한글 음절을 자모 단위로 분해하여 1글자 오타(러/리, 드/브, 샘/쌤 등) 유사도를 정밀 계산한다."""
+    out: List[str] = []
+    for ch in text:
+        code = ord(ch)
+        if 0xAC00 <= code <= 0xD7A3:
+            offset = code - 0xAC00
+            cho = offset // 588
+            jung = (offset % 588) // 28
+            jong = offset % 28
+            out.append(_HANGUL_CHOSUNG[cho])
+            out.append(_HANGUL_JUNGSUNG[jung])
+            if jong:
+                out.append(_HANGUL_JONGSUNG[jong])
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _normalize_room_token(name: str) -> str:
+    """공백·특수기호(_ - () [] .) 제거 및 소문자 정규화."""
+    return re.sub(r"[\s_\-()\[\].,·]+", "", (name or "").lower())
+
+
+def _extract_upload_prefix_and_ts(filepath: Path) -> tuple:
+    """업로드 파일명에서 채팅방 접두사와 최신순 정렬 키(파일명 타임스탬프 + mtime)를 추출한다.
+
+    예: 'AI네이티브)KakaoTalk_20261223_0852_00_441_group.txt' -> prefix='AI네이티브', ts=('20261223','0852','00','0441', mtime)
+    """
+    stem = filepath.stem
+    parts = re.split(r"[_)\-\s(\[\]]*KakaoTalk(?:_Chats?)?[_)\-\s]*", stem, maxsplit=1, flags=re.IGNORECASE)
+    prefix = parts[0].strip(" _-()[]") if parts and parts[0].strip(" _-()[]") else stem
+
+    ts_match = re.search(r"(\d{8})[_-](\d{4})(?:[_-](\d{2}))?(?:[_-](\d+))?", stem)
+    try:
+        mtime = filepath.stat().st_mtime
+    except OSError:
+        mtime = 0.0
+
+    if ts_match:
+        d_part = ts_match.group(1)
+        hm_part = ts_match.group(2)
+        s_part = ts_match.group(3) or "00"
+        ms_part = (ts_match.group(4) or "0").zfill(4)
+        ts_key = (1, d_part, hm_part, s_part, ms_part, mtime)
+        ts_display = f"{d_part[4:6]}/{d_part[6:8]} {hm_part[:2]}:{hm_part[2:4]}"
+    else:
+        dt_str = datetime.fromtimestamp(mtime).strftime("%Y%m%d%H%M%S") if mtime else ""
+        ts_key = (0, dt_str, "", "", "", mtime)
+        ts_display = datetime.fromtimestamp(mtime).strftime("%m/%d %H:%M") if mtime else "-"
+
+    return prefix, ts_key, ts_display
+
+
+def _compute_room_file_similarity(room_name: str, file_prefix: str) -> tuple:
+    """채팅방 이름과 파일 접두사 간 유사도 (0.0~1.0) 및 매칭 종류('exact'|'fuzzy'|'') 반환."""
+    from difflib import SequenceMatcher
+
+    if not room_name or not file_prefix:
+        return 0.0, ""
+    if room_name.strip() == file_prefix.strip():
+        return 1.0, "exact"
+
+    norm_r = _normalize_room_token(room_name)
+    norm_f = _normalize_room_token(file_prefix)
+    if not norm_r or not norm_f:
+        return 0.0, ""
+    if norm_r == norm_f:
+        return 0.995, "exact"
+
+    shorter, longer = (norm_r, norm_f) if len(norm_r) <= len(norm_f) else (norm_f, norm_r)
+    prefix_score = 0.0
+    if len(shorter) >= 3 and longer.startswith(shorter):
+        prefix_score = 0.85 + 0.12 * (len(shorter) / len(longer))
+    elif len(shorter) >= 3 and shorter in longer:
+        prefix_score = 0.78 + 0.12 * (len(shorter) / len(longer))
+
+    jamo_r = _decompose_hangul_jamo(norm_r)
+    jamo_f = _decompose_hangul_jamo(norm_f)
+    jamo_score = SequenceMatcher(None, jamo_r, jamo_f).ratio()
+    char_score = SequenceMatcher(None, norm_r, norm_f).ratio()
+
+    best = max(prefix_score, jamo_score, char_score)
+    if best >= 0.68:
+        return best, "fuzzy"
+    return best, ""
+
+
+def match_rooms_to_latest_upload_files(
+    room_names: List[str], upload_dir: Path
+) -> Dict[str, Dict[str, Any]]:
+    """전체 채팅방 목록에 대해 upload_dir 내 가장 적합한 최신 대화 파일을 1:1 최적 매칭한다.
+
+    동일 접두사 파일이 여러 개 있으면 항상 가장 최신(타임스탬프/수정시각 기준) 파일을 선택하고,
+    정확 일치(1.0)를 먼저 확정한 뒤 유사 매칭을 점수 순으로 배정해 오매칭을 방지한다.
+    """
+    result: Dict[str, Dict[str, Any]] = {
+        rn: {"path": None, "score": 0.0, "kind": "", "ts_display": "", "size_kb": 0.0}
+        for rn in room_names
+    }
+    if not upload_dir.exists():
+        return result
+
+    candidates_by_norm_prefix: Dict[str, Dict[str, Any]] = {}
+    for ext in ("*.txt", "*.csv"):
+        for fp in upload_dir.glob(ext):
+            if not fp.is_file():
+                continue
+            prefix, ts_key, ts_display = _extract_upload_prefix_and_ts(fp)
+            norm_p = _normalize_room_token(prefix) or fp.stem.lower()
+            try:
+                size_kb = fp.stat().st_size / 1024.0
+            except OSError:
+                size_kb = 0.0
+
+            prev = candidates_by_norm_prefix.get(norm_p)
+            if prev is None or ts_key > prev["ts_key"]:
+                candidates_by_norm_prefix[norm_p] = {
+                    "path": fp,
+                    "prefix": prefix,
+                    "ts_key": ts_key,
+                    "ts_display": ts_display,
+                    "size_kb": size_kb,
+                }
+
+    candidates = list(candidates_by_norm_prefix.values())
+    if not candidates:
+        return result
+
+    scored_pairs = []
+    for r_idx, rn in enumerate(room_names):
+        for c_idx, cand in enumerate(candidates):
+            score, kind = _compute_room_file_similarity(rn, cand["prefix"])
+            if kind:
+                scored_pairs.append((score, cand["ts_key"], r_idx, c_idx))
+
+    # 점수 내림차순 → 최신 시각 내림차순으로 1:1 그리디 배정
+    scored_pairs.sort(key=lambda x: (x[0], x[1]), reverse=True)
+    assigned_rooms: set = set()
+    assigned_cands: set = set()
+
+    for score, _, r_idx, c_idx in scored_pairs:
+        if r_idx in assigned_rooms or c_idx in assigned_cands:
+            continue
+        assigned_rooms.add(r_idx)
+        assigned_cands.add(c_idx)
+        rn = room_names[r_idx]
+        cand = candidates[c_idx]
+        kind = "exact" if score >= 0.99 else "fuzzy"
+        result[rn] = {
+            "path": cand["path"],
+            "score": score,
+            "kind": kind,
+            "ts_display": cand["ts_display"],
+            "size_kb": cand["size_kb"],
+        }
+
+    return result
+
+
+class BatchUploadDialog(QDialog):
+    """전체 채팅방 일괄 파일 업로드 다이얼로그 (upload/ 최신 파일 자동 매칭 + 수동 변경)."""
+
+    def __init__(self, rooms_info: List[tuple], parent=None):
+        """
+        Args:
+            rooms_info: [(room_id, room_name, msg_count), ...]
+        """
+        super().__init__(parent)
+        self.setWindowTitle("📤 전체 채팅방 일괄 파일 업로드")
+        self.resize(940, 650)
+        self.setMinimumSize(780, 500)
+
+        self.rooms_info = rooms_info
+        self.upload_dir = Path(__file__).parent.parent.parent / "upload"
+        self.upload_dir.mkdir(parents=True, exist_ok=True)
+        # row_idx -> {"room_name": str, "path": Optional[Path], "kind": str, "score": float, "ts_display": str, "size_kb": float}
+        self._row_states: List[Dict[str, Any]] = []
+        self._checkboxes: List[QCheckBox] = []
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 14, 16, 14)
+
+        # 상단 안내 헤더
+        header = QLabel(
+            "📤 <b>전체 채팅방 일괄 업로드</b> — 업로드 폴더에서 각 채팅방과 이름이 비슷한 <b>가장 최신 파일</b>을 자동 매칭합니다."
+        )
+        header.setStyleSheet(
+            "font-size: 13px; padding: 10px 12px; background-color: #FEE500; color: #191919; border-radius: 8px;"
+        )
+        layout.addWidget(header)
+
+        # 폴더 선택 + 일괄 선택 바
+        top_bar = QHBoxLayout()
+        top_bar.setSpacing(8)
+
+        self.dir_label = ElidedLabel(f"📁 폴더: {self.upload_dir}")
+        self.dir_label.setStyleSheet("font-size: 12px; color: #333333; padding: 4px 6px; background: #F5F5F5; border-radius: 4px;")
+        top_bar.addWidget(self.dir_label, 1)
+
+        change_dir_btn = QPushButton("📂 폴더 변경")
+        change_dir_btn.setStyleSheet("QPushButton { padding: 5px 10px; font-size: 12px; }")
+        change_dir_btn.clicked.connect(self._on_change_dir)
+        top_bar.addWidget(change_dir_btn)
+
+        rematch_btn = QPushButton("🔄 자동 재매칭")
+        rematch_btn.setStyleSheet("QPushButton { padding: 5px 10px; font-size: 12px; }")
+        rematch_btn.clicked.connect(self._auto_match_all)
+        top_bar.addWidget(rematch_btn)
+
+        layout.addLayout(top_bar)
+
+        # 매칭 통계 + 전체 선택/해제
+        ctrl_bar = QHBoxLayout()
+        self.summary_label = QLabel("")
+        self.summary_label.setStyleSheet("font-size: 12px; color: #444444; font-weight: bold;")
+        ctrl_bar.addWidget(self.summary_label, 1)
+
+        select_matched_btn = QPushButton("✅ 매칭된 방 모두 선택")
+        select_matched_btn.setStyleSheet("QPushButton { background-color: #F0F0F0; color: #222; padding: 4px 10px; font-size: 11px; }")
+        select_matched_btn.clicked.connect(self._select_all_matched)
+        ctrl_bar.addWidget(select_matched_btn)
+
+        unselect_all_btn = QPushButton("⬜ 전체 해제")
+        unselect_all_btn.setStyleSheet("QPushButton { background-color: #F0F0F0; color: #222; padding: 4px 10px; font-size: 11px; }")
+        unselect_all_btn.clicked.connect(self._unselect_all)
+        ctrl_bar.addWidget(unselect_all_btn)
+
+        layout.addLayout(ctrl_bar)
+
+        # 채팅방 × 파일 매칭 테이블
+        self.table = QTableWidget(len(self.rooms_info), 5, self)
+        self.table.setHorizontalHeaderLabels(["선택", "채팅방", "매칭 상태", "선택된 최신 대화 파일", "파일 수정"])
+        self.table.verticalHeader().setVisible(False)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setAlternatingRowColors(True)
+        self.table.setStyleSheet("""
+            QTableWidget {
+                border: 1px solid #E0E0E0;
+                border-radius: 6px;
+                font-size: 12px;
+                gridline-color: #F0F0F0;
+            }
+            QHeaderView::section {
+                background-color: #F8F8F8;
+                padding: 6px;
+                border: none;
+                border-bottom: 1px solid #E0E0E0;
+                font-weight: bold;
+                font-size: 12px;
+            }
+        """)
+        hh = self.table.horizontalHeader()
+        hh.setSectionResizeMode(0, QHeaderView.Fixed)
+        hh.setSectionResizeMode(1, QHeaderView.Interactive)
+        hh.setSectionResizeMode(2, QHeaderView.Fixed)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        hh.setSectionResizeMode(4, QHeaderView.Fixed)
+        self.table.setColumnWidth(0, 50)
+        self.table.setColumnWidth(1, 175)
+        self.table.setColumnWidth(2, 110)
+        self.table.setColumnWidth(4, 130)
+
+        layout.addWidget(self.table, 1)
+
+        # 하단 버튼 바
+        bottom_bar = QHBoxLayout()
+        self.selected_count_label = QLabel("선택됨: 0개 채팅방")
+        self.selected_count_label.setStyleSheet("font-size: 12px; font-weight: bold; color: #1976D2;")
+        bottom_bar.addWidget(self.selected_count_label)
+        bottom_bar.addStretch()
+
+        cancel_btn = QPushButton("취소")
+        cancel_btn.setStyleSheet("QPushButton { background-color: #F5F5F5; color: #333333; padding: 9px 22px; }")
+        cancel_btn.clicked.connect(self.reject)
+        bottom_bar.addWidget(cancel_btn)
+
+        self.start_btn = QPushButton("📤 일괄 업로드 시작")
+        self.start_btn.setStyleSheet(
+            "QPushButton { background-color: #FEE500; color: #191919; font-weight: bold; padding: 9px 24px; }"
+            "QPushButton:disabled { background-color: #E0E0E0; color: #999999; }"
+        )
+        self.start_btn.clicked.connect(self.accept)
+        self.start_btn.setDefault(True)
+        bottom_bar.addWidget(self.start_btn)
+
+        layout.addLayout(bottom_bar)
+
+        self._init_rows()
+        self._auto_match_all()
+
+    def _init_rows(self):
+        self._row_states = []
+        self._checkboxes = []
+
+        for row, (room_id, room_name, msg_count) in enumerate(self.rooms_info):
+            self.table.setRowHeight(row, 36)
+            self._row_states.append({
+                "room_id": room_id,
+                "room_name": room_name,
+                "msg_count": msg_count,
+                "path": None,
+                "kind": "",
+                "score": 0.0,
+                "ts_display": "",
+                "size_kb": 0.0,
+            })
+
+            # Col 0: 체크박스
+            cb_wrap = QWidget()
+            cb_layout = QHBoxLayout(cb_wrap)
+            cb_layout.setContentsMargins(0, 0, 0, 0)
+            cb_layout.setAlignment(Qt.AlignCenter)
+            cb = QCheckBox()
+            cb.stateChanged.connect(self._update_counts)
+            cb_layout.addWidget(cb)
+            self.table.setCellWidget(row, 0, cb_wrap)
+            self._checkboxes.append(cb)
+
+            # Col 1: 채팅방명
+            room_item = QTableWidgetItem(room_name)
+            font = room_item.font()
+            font.setBold(True)
+            room_item.setFont(font)
+            room_item.setToolTip(f"{room_name} (기존 메시지 {msg_count:,}개)")
+            self.table.setItem(row, 1, room_item)
+
+            # Col 2: 매칭 상태
+            status_item = QTableWidgetItem("⚪ 미매칭")
+            status_item.setTextAlignment(Qt.AlignCenter)
+            self.table.setItem(row, 2, status_item)
+
+            # Col 3: 선택된 파일
+            file_item = QTableWidgetItem("선택된 파일 없음")
+            self.table.setItem(row, 3, file_item)
+
+            # Col 4: [선택...] [✖]
+            btn_wrap = QWidget()
+            btn_layout = QHBoxLayout(btn_wrap)
+            btn_layout.setContentsMargins(4, 2, 4, 2)
+            btn_layout.setSpacing(4)
+
+            pick_btn = QPushButton("📂 선택")
+            pick_btn.setStyleSheet("QPushButton { padding: 3px 8px; font-size: 11px; }")
+            pick_btn.clicked.connect(lambda _=False, r=row: self._pick_file_for_row(r))
+            btn_layout.addWidget(pick_btn, 1)
+
+            clear_btn = QPushButton("✖")
+            clear_btn.setToolTip("파일 선택 해제")
+            clear_btn.setFixedWidth(26)
+            clear_btn.setStyleSheet("QPushButton { background-color: #F0F0F0; color: #666; padding: 3px 0; font-size: 11px; }")
+            clear_btn.clicked.connect(lambda _=False, r=row: self._clear_file_for_row(r))
+            btn_layout.addWidget(clear_btn)
+
+            self.table.setCellWidget(row, 4, btn_wrap)
+
+    def _auto_match_all(self):
+        room_names = [st["room_name"] for st in self._row_states]
+        matched = match_rooms_to_latest_upload_files(room_names, self.upload_dir)
+
+        for row, st in enumerate(self._row_states):
+            info = matched.get(st["room_name"], {})
+            st["path"] = info.get("path")
+            st["kind"] = info.get("kind", "")
+            st["score"] = info.get("score", 0.0)
+            st["ts_display"] = info.get("ts_display", "")
+            st["size_kb"] = info.get("size_kb", 0.0)
+            self._render_row(row, auto_check=True)
+
+        self._update_counts()
+
+    def _render_row(self, row: int, auto_check: bool = False):
+        st = self._row_states[row]
+        cb = self._checkboxes[row]
+        status_item = self.table.item(row, 2)
+        file_item = self.table.item(row, 3)
+        fp: Optional[Path] = st["path"]
+
+        cb.blockSignals(True)
+        if fp is not None and fp.exists():
+            cb.setEnabled(True)
+            if auto_check:
+                cb.setChecked(True)
+            size_str = f"{st['size_kb'] / 1024:.1f}MB" if st["size_kb"] >= 1024 else f"{max(1, int(round(st['size_kb'])))}KB"
+            meta = f" ({st['ts_display']} · {size_str})" if st["ts_display"] else f" ({size_str})"
+            file_item.setText(f"{fp.name}{meta}")
+            file_item.setForeground(QColor("#191919"))
+            file_item.setToolTip(str(fp))
+
+            if st["kind"] == "exact":
+                status_item.setText("✅ 정확 일치")
+                status_item.setForeground(QColor("#2E7D32"))
+                status_item.setBackground(QColor("#E8F5E9"))
+            elif st["kind"] == "manual":
+                status_item.setText("✏️ 수동 지정")
+                status_item.setForeground(QColor("#1565C0"))
+                status_item.setBackground(QColor("#E3F2FD"))
+            else:
+                pct = int(round(st["score"] * 100))
+                status_item.setText(f"🟡 유사 ({pct}%)")
+                status_item.setForeground(QColor("#E65100"))
+                status_item.setBackground(QColor("#FFF8E1"))
+        else:
+            cb.setChecked(False)
+            cb.setEnabled(False)
+            status_item.setText("⚪ 미매칭")
+            status_item.setForeground(QColor("#999999"))
+            status_item.setBackground(QColor("#FFFFFF"))
+            file_item.setText("매칭된 파일 없음 — 우측 [📂 선택]으로 지정 가능")
+            file_item.setForeground(QColor("#999999"))
+            file_item.setToolTip("")
+        cb.blockSignals(False)
+
+    def _pick_file_for_row(self, row: int):
+        st = self._row_states[row]
+        file_path, _ = QFileDialog.getOpenFileName(
+            self,
+            f"'{st['room_name']}' 대화 파일 선택",
+            str(self.upload_dir),
+            "대화 파일 (*.txt *.csv);;모든 파일 (*.*)",
+        )
+        if not file_path:
+            return
+        fp = Path(file_path)
+        _, _, ts_display = _extract_upload_prefix_and_ts(fp)
+        try:
+            size_kb = fp.stat().st_size / 1024.0
+        except OSError:
+            size_kb = 0.0
+        st["path"] = fp
+        st["kind"] = "manual"
+        st["score"] = 1.0
+        st["ts_display"] = ts_display
+        st["size_kb"] = size_kb
+        self._render_row(row, auto_check=True)
+        self._checkboxes[row].setChecked(True)
+        self._update_counts()
+
+    def _clear_file_for_row(self, row: int):
+        st = self._row_states[row]
+        st["path"] = None
+        st["kind"] = ""
+        st["score"] = 0.0
+        st["ts_display"] = ""
+        st["size_kb"] = 0.0
+        self._render_row(row, auto_check=False)
+        self._update_counts()
+
+    def _on_change_dir(self):
+        chosen = QFileDialog.getExistingDirectory(
+            self, "카카오톡 대화 파일 폴더 선택", str(self.upload_dir)
+        )
+        if chosen:
+            self.upload_dir = Path(chosen)
+            self.dir_label.setText(f"📁 폴더: {self.upload_dir}")
+            self._auto_match_all()
+
+    def _select_all_matched(self):
+        for row, st in enumerate(self._row_states):
+            cb = self._checkboxes[row]
+            cb.blockSignals(True)
+            cb.setChecked(st["path"] is not None and st["path"].exists())
+            cb.blockSignals(False)
+        self._update_counts()
+
+    def _unselect_all(self):
+        for cb in self._checkboxes:
+            cb.blockSignals(True)
+            cb.setChecked(False)
+            cb.blockSignals(False)
+        self._update_counts()
+
+    def _update_counts(self):
+        total = len(self._row_states)
+        exact = sum(1 for st in self._row_states if st["path"] is not None and st["kind"] == "exact")
+        fuzzy = sum(1 for st in self._row_states if st["path"] is not None and st["kind"] == "fuzzy")
+        manual = sum(1 for st in self._row_states if st["path"] is not None and st["kind"] == "manual")
+        unmatched = total - exact - fuzzy - manual
+        selected = sum(
+            1 for row, cb in enumerate(self._checkboxes)
+            if cb.isChecked() and self._row_states[row]["path"] is not None
+        )
+
+        parts = [f"📊 전체 {total}개 채팅방", f"✅ 정확 {exact}개", f"🟡 유사 {fuzzy}개"]
+        if manual:
+            parts.append(f"✏️ 수동 {manual}개")
+        parts.append(f"⚪ 미매칭 {unmatched}개")
+        if fuzzy > 0:
+            parts.append("— 🟡 유사 매칭 항목을 확인해 주세요")
+        self.summary_label.setText(" · ".join(parts))
+
+        self.selected_count_label.setText(f"선택됨: {selected}개 채팅방")
+        self.start_btn.setEnabled(selected > 0)
+        self.start_btn.setText(f"📤 선택된 {selected}개 일괄 업로드" if selected > 0 else "📤 일괄 업로드")
+
+    def selected_uploads(self) -> List[tuple]:
+        """선택된 [(file_path_str, room_name), ...] 반환."""
+        uploads: List[tuple] = []
+        for row, cb in enumerate(self._checkboxes):
+            st = self._row_states[row]
+            if cb.isChecked() and st["path"] is not None and st["path"].exists():
+                uploads.append((str(st["path"]), st["room_name"]))
+        return uploads
+
+
 class SettingsDialog(QDialog):
     """설정 다이얼로그."""
     
@@ -1891,6 +2511,7 @@ class MainWindow(QMainWindow):
         self._bg_workers: set = set()  # 실행 중 워커 참조 유지 (종료 전 GC → Qt abort 방지)
         self.backup_worker: Optional[BackupWorker] = None
         self.room_list_worker: Optional[RoomListLoadWorker] = None
+        self.all_rooms_scan_worker: Optional[AllRoomsScanWorker] = None
         self._pending_delete_room: Optional[tuple] = None  # 백업 후 삭제 대기 (room_id, room_name)
 
         # 채팅방 목록 로딩 카드 (실제 진행률 표시, v2.9.16)
@@ -2749,7 +3370,15 @@ class MainWindow(QMainWindow):
         
         # 도구 메뉴
         tools_menu = menubar.addMenu("도구")
-        
+
+        batch_upload_action = QAction("📤 일괄 업로드...", self)
+        batch_upload_action.setShortcut("Ctrl+Shift+O")
+        batch_upload_action.setToolTip("upload/ 폴더에서 각 채팅방의 최신 대화 파일을 자동 매칭하여 일괄 업로드")
+        batch_upload_action.triggered.connect(self._on_batch_upload)
+        tools_menu.addAction(batch_upload_action)
+
+        tools_menu.addSeparator()
+
         detail_action = QAction("🔍 상세 분석 생성", self)
         detail_action.setShortcut("Ctrl+G")
         detail_action.triggered.connect(self._on_generate_detail_with_options)
@@ -3010,6 +3639,22 @@ class MainWindow(QMainWindow):
         if self.current_room_id:
             self._highlight_selected_room(self.current_room_id)
 
+        # 기동 직후 백그라운드에서 채팅방별 날짜 캐시를 조용히 예열하여 Ctrl+Shift+G 즉시(0.003초) 오픈 보장
+        # 사용자가 직접 전체 분석 스캔을 시작하면(_fg_scan_active) 예열 스레드는 즉시 양보해 NAS 경합을 막는다.
+        room_names_snapshot = [r.name for r, _ in rooms_with_counts]
+
+        def _prewarm_dates_cache():
+            st = get_storage()
+            for rn in room_names_snapshot:
+                if getattr(st, "_fg_scan_active", False):
+                    break
+                st.get_available_dates(rn)
+                if getattr(st, "_fg_scan_active", False):
+                    break
+                st.get_summarized_dates(rn)
+
+        threading.Thread(target=_prewarm_dates_cache, daemon=True).start()
+
     def _render_room_list(self, preserve_scroll: bool = True):
         """메모리에 캐시된 채팅방 목록을 정렬 모드에 맞추어 UI 렌더링.
 
@@ -3129,8 +3774,12 @@ class MainWindow(QMainWindow):
         """채팅방 캐시 무효화. room_id=None이면 전체 캐시 초기화."""
         if room_id is None:
             self._room_cache.clear()
+            get_storage().invalidate_room_dates_cache()
         else:
             self._room_cache.pop(room_id, None)
+            rn = self._room_name_for(room_id)
+            if rn:
+                get_storage().invalidate_room_dates_cache(rn)
         # 현재 방 통계가 무효화되면 대시보드 갱신용으로 백그라운드 재조회
         if self.current_room_id and (room_id is None or room_id == self.current_room_id):
             self._room_stats_seq += 1
@@ -3504,6 +4153,45 @@ class MainWindow(QMainWindow):
         self.generate_btn.setEnabled(False)
         self._start_next_upload()
 
+    @Slot()
+    def _on_batch_upload(self):
+        """전체 채팅방 일괄 파일 업로드 (도구 -> 일괄 업로드)."""
+        # 목록 캐시가 있으면 즉시 사용, 없으면 DB에서 조회
+        if self._cached_rooms_with_counts:
+            sorted_rooms = self._sort_rooms_with_counts(
+                self._cached_rooms_with_counts, self._room_sort_mode
+            )
+            rooms_info = [(r.id, r.name, cnt) for r, cnt in sorted_rooms]
+        else:
+            db_rooms = self.db.get_all_rooms()
+            rooms_info = [(r.id, r.name, 0) for r in db_rooms]
+
+        if not rooms_info:
+            QMessageBox.warning(self, "일괄 업로드", "등록된 채팅방이 없습니다.\n먼저 채팅방을 추가하세요.")
+            return
+
+        dialog = BatchUploadDialog(rooms_info, self)
+        if dialog.exec() != QDialog.Accepted:
+            return
+
+        selected = dialog.selected_uploads()
+        if not selected:
+            return
+
+        for file_path, room_name in selected:
+            self._upload_queue.append((file_path, room_name))
+        self._upload_batch_total += len(selected)
+
+        if self.upload_worker is not None and self.upload_worker.isRunning():
+            self._update_status(
+                f"일괄 업로드 {len(selected)}개 대기열에 추가 (총 {len(self._upload_queue)}개 대기)",
+                "info",
+            )
+            return
+
+        self.generate_btn.setEnabled(False)
+        self._start_next_upload()
+
     def _start_next_upload(self):
         """대기열의 다음 파일을 업로드한다. 한 번에 하나만 실행 (SQLite 단일 쓰기)."""
         file_path, room_name = self._upload_queue.popleft()
@@ -3581,9 +4269,14 @@ class MainWindow(QMainWindow):
             summary = f"성공 {len(ok)}개 / 실패 {len(failed)}개"
             if failed:
                 self._update_status(f"업로드 완료 ({summary})", "warning")
-                self._popup("업로드 완료", f"{summary}\n\n{body}", QMessageBox.Warning)
             else:
                 self._update_status(f"업로드 완료 ({summary})", "success")
+
+            if len(results) > 5:
+                self._show_batch_upload_result_dialog(summary, results, has_failures=bool(failed))
+            elif failed:
+                self._popup("업로드 완료", f"{summary}\n\n{body}", QMessageBox.Warning)
+            else:
                 self._popup("업로드 완료", f"{summary}\n\n{body}", QMessageBox.Information)
 
         # 업로드된 방을 '현재 보고 있는 방'일 때만 재선택해 화면을 갱신한다.
@@ -3598,6 +4291,46 @@ class MainWindow(QMainWindow):
             )
             self._on_room_selected(last_room_id, file_path)
     
+    def _show_batch_upload_result_dialog(self, summary: str, results: List[tuple], has_failures: bool = False):
+        """다수 채팅방 일괄 업로드 완료 시 화면 밖으로 넘치지 않는 스크롤 결과 다이얼로그를 표시한다."""
+        dlg = QDialog(self)
+        dlg.setWindowTitle("📤 일괄 업로드 완료")
+        dlg.resize(560, 480)
+        layout = QVBoxLayout(dlg)
+        layout.setSpacing(10)
+        layout.setContentsMargins(16, 14, 16, 14)
+
+        badge_bg = "#FFF3E0" if has_failures else "#E8F5E9"
+        badge_fg = "#E65100" if has_failures else "#2E7D32"
+        header = QLabel(f"<b>📤 일괄 업로드 결과 — {html_escape(summary)}</b>")
+        header.setStyleSheet(
+            f"font-size: 14px; padding: 10px 12px; background-color: {badge_bg}; color: {badge_fg}; border-radius: 6px;"
+        )
+        layout.addWidget(header)
+
+        browser = QTextBrowser()
+        browser.setStyleSheet("border: 1px solid #E0E0E0; border-radius: 6px; padding: 8px; font-size: 12px;")
+        items_html = []
+        for ok_flag, msg, _ in results:
+            border_c = "#81C784" if ok_flag else "#E57373"
+            escaped = html_escape(msg).replace("\n", "<br>")
+            items_html.append(
+                f"<div style='border-left: 3px solid {border_c}; padding: 6px 10px; margin-bottom: 8px; background: #FAFAFA;'>{escaped}</div>"
+            )
+        browser.setHtml("".join(items_html))
+        layout.addWidget(browser, 1)
+
+        btn_row = QHBoxLayout()
+        btn_row.addStretch()
+        ok_btn = QPushButton("확인")
+        ok_btn.setStyleSheet("QPushButton { padding: 8px 28px; font-weight: bold; }")
+        ok_btn.clicked.connect(dlg.accept)
+        ok_btn.setDefault(True)
+        btn_row.addWidget(ok_btn)
+        layout.addLayout(btn_row)
+
+        dlg.exec()
+
     def _popup(self, title: str, text: str, icon=QMessageBox.Information):
         """소리 없는 메시지 팝업.
 
@@ -3718,42 +4451,62 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "오류", f"전체 상세 분석 준비 중 오류:\n{e}")
 
     def _on_generate_all_rooms_detail_impl(self):
-        """전체 채팅방 상세 분석 일괄 생성 (구현부)."""
+        """전체 채팅방 상세 분석 일괄 생성 — 상태바에 기동 표시 후 비동기 병렬 스캔 수행."""
         if self._summary_in_progress:
             QMessageBox.warning(self, "알림", "이미 작업이 진행 중입니다.")
             return
+        if self.all_rooms_scan_worker is not None and self.all_rooms_scan_worker.isRunning():
+            return
+        if self._busy_guard("전체 채팅방 상세 분석"):
+            return
 
-        from file_storage import get_storage
-        storage = get_storage()
-
-        # DB 채팅방 + 파일 저장소 채팅방 통합 (v2.9.0)
-        db_rooms_map = {}
+        cached_db_map = None
         if self._cached_rooms_with_counts:
-            for r, count in self._cached_rooms_with_counts:
-                db_rooms_map[r.name] = (r.id, count, r.last_sync_at)
-        else:
-            for r in self.db.get_all_rooms():
-                db_rooms_map[r.name] = (r.id, self.db.get_message_count_by_room(r.id), r.last_sync_at)
+            cached_db_map = {
+                r.name: (r.id, count, r.last_sync_at)
+                for r, count in self._cached_rooms_with_counts
+            }
 
-        file_rooms = storage.get_all_rooms()
-        all_room_names = sorted(set(list(db_rooms_map.keys()) + file_rooms))
+        self._show_status_progress(
+            room_name="",
+            llm_name="기동 중",
+            initial_message="🔍 전체 채팅방 분석 현황 기동 중...",
+            icon="🔍",
+            cancel_tooltip="현황 조회 취소",
+        )
+        self._update_status("🔍 전체 채팅방 분석 현황 기동 중...", "working")
+
+        worker = AllRoomsScanWorker(cached_db_map=cached_db_map)
+        self.all_rooms_scan_worker = worker
+        worker.progress.connect(self.summary_progress_widget.update_progress)
+        worker.progress.connect(lambda _p, m: self._update_status(m, "working"))
+        self.summary_progress_widget.cancel_requested.connect(worker.cancel)
+        self._launch_worker(worker, self._on_all_rooms_scan_finished)
+
+    @Slot(bool, object, str)
+    def _on_all_rooms_scan_finished(self, success: bool, payload: object, err_msg: str):
+        """전체 채팅방 현황 스캔 완료 → 다이얼로그 표시."""
+        self._hide_status_progress()
+
+        if not success:
+            if err_msg == "cancelled":
+                self._update_status("⏹️ 전체 채팅방 현황 조회 취소됨", "info")
+                return
+            self._update_status("❌ 전체 채팅방 현황 조회 실패", "error")
+            QMessageBox.warning(self, "오류", f"전체 상세 분석 준비 중 오류:\n{err_msg}")
+            return
+
+        self._update_status("준비", "success")
+
+        data = payload or {}
+        all_room_names = data.get("all_room_names", [])
+        room_info = data.get("room_info", [])
+        total_needed = data.get("total_needed", 0)
+        missing_dates_map = data.get("missing_dates_map", {})
 
         if not all_room_names:
             QMessageBox.warning(self, "알림", "채팅방이 없습니다.")
             return
-
-        # 각 채팅방별 상세 분석 필요 날짜 수 및 메시지 수 집계 (빠른 set 비교)
-        QApplication.processEvents()  # UI 응답성 유지
-        room_info = []
-        total_needed = 0
-        for room_name in all_room_names:
-            room_stat = db_rooms_map.get(room_name, (0, 0, None))
-            room_id, msg_cnt, last_sync = room_stat
-            available = set(storage.get_available_dates(room_name))
-            done = set(storage.get_summarized_dates(room_name))
-            needing = len(available - done)
-            room_info.append((room_id, room_name, len(available), needing, msg_cnt, last_sync))
-            total_needed += needing
 
         if total_needed == 0:
             QMessageBox.information(
@@ -3922,9 +4675,12 @@ class MainWindow(QMainWindow):
 
         self._update_status(f"🔍 전체 채팅방 상세 분석 중... ({max_lanes}레인)", "working")
 
-        # v2.9.16: 병렬 워커로 통합 (레인 1 = 순차와 동일 동작)
+        # v2.9.16/v2.9.26: 병렬 워커로 통합 + 사전 스캔된 날짜 맵 전달로 중복 스캔 생략
         self.all_rooms_detail_worker = ParallelAllRoomsDetailWorker(
-            target_rooms, selected_llms, max_lanes=max_lanes
+            target_rooms,
+            selected_llms,
+            max_lanes=max_lanes,
+            precomputed_dates=missing_dates_map,
         )
         self.all_rooms_detail_worker.progress.connect(
             self.summary_progress_widget.update_progress
@@ -4069,6 +4825,7 @@ class MainWindow(QMainWindow):
             or (self.backup_worker and self.backup_worker.isRunning())
             or (self.recovery_worker and self.recovery_worker.isRunning())
             or (self.upload_worker and self.upload_worker.isRunning())
+            or (self.all_rooms_scan_worker and self.all_rooms_scan_worker.isRunning())
         )
         if is_busy:
             QMessageBox.warning(
@@ -4726,7 +5483,7 @@ class MainWindow(QMainWindow):
         llm_flags = {
             "glm": "🇨🇳", "chatgpt": "🇺🇸", "minimax": "🇨🇳", "deepseek": "🇨🇳",
             "perplexity": "🇺🇸", "grok": "🇺🇸", "qwen-or": "🇨🇳", "qwen-kilo": "🇨🇳",
-            "commandcode": "🌐", "mimo": "🇨🇳", "ollama": "🖥️",
+            "commandcode": "🌐", "opencode-go": "🚀", "mimo": "🇨🇳", "ollama": "🖥️",
         }
         default_key = config.DEFAULT_PROVIDER
         preferred = (
@@ -5632,7 +6389,7 @@ class MainWindow(QMainWindow):
         QMessageBox.about(
             self, "카카오톡 대화 분석기",
             """<h3>🗨️ 카카오톡 대화 분석기</h3>
-            <p>버전 2.9.25</p>
+            <p>버전 2.9.26</p>
             <p>카카오톡 대화를 분석하고 AI로 상세 분석하는 도구입니다.</p>
             <p>제작자: 민연홍<br>
             <a href="https://github.com/YeonHongMin/kakao-chat-summary">https://github.com/YeonHongMin/kakao-chat-summary</a></p>

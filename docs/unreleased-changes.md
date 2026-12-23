@@ -1,10 +1,38 @@
-# v2.9.21 및 이전 버전 변경 내역
+# v2.9.26 및 이전 버전 변경 내역
 
-> **앱 표시 버전**: `2.9.21` (`src/app.py`, About 다이얼로그)  
-> **작성일**: 2026-10-20  
-> 최신: v2.9.21 — 업로드 후속 처리 개선 (행/선택 강탈/알림음).
+> **앱 표시 버전**: `2.9.26` (`src/app.py`, About 다이얼로그, `start_background.ps1`)  
+> **작성일**: 2026-12-24  
+> 최신: v2.9.26 — 전체 채팅방 일괄 업로드(`Ctrl+Shift+O`), OpenCode Go(`deepseek-v4.1-flash`) 추가, `files_archive.zip` 단일 아카이브 고속 백업·즉시 취소.
 
 ---
+
+## 0. 전체 채팅방 일괄 업로드, OpenCode Go 및 아카이브 고속 백업 (v2.9.26)
+
+- **📤 전체 채팅방 일괄 업로드 (`도구 → 📤 일괄 업로드...`, `Ctrl+Shift+O`)**:
+  - `BatchUploadDialog` 및 `match_rooms_to_latest_upload_files`: 전체 채팅방과 `upload/` 폴더 내 최신 대화 파일을 한글 자모 분해 유사도 + 기호 정규화(`_` / `-` / `)KakaoTalk_`) 기반으로 1:1 자동 매칭.
+  - 행별 `[📂 선택]` / `[✖]` 수동 변경·해제, 폴더 변경 및 자동 재매칭, 다수 방 업로드 완료 시 스크롤 결과 다이얼로그(`_show_batch_upload_result_dialog`) 제공.
+- **🚀 OpenCode Go (`opencode-go`) 제공자 추가**:
+  - `https://opencode.ai/inference/go/openai/v1/chat/completions`, 기본 모델 `deepseek-v4.1-flash` (1M 컨텍스트, 출력 131,072, `reasoning_effort="low"`, `OPENCODE_API_KEY`).
+  - OpenCode Go 공식 API 규격에 맞추어 대화 단위 `x-opencode-session` UUID 및 앱 `User-Agent`(`kakao-chat-summary/2.9.26`) 헤더 자동 전송, 미지원 모델 `temperature` 400 자동 제외 폴백 추가.
+- **⚡ 전체 채팅방 상세 분석(`Ctrl+Shift+G`) 기동 멈춤 해소 (`AllRoomsScanWorker`, `scan_all_rooms_date_status`)**:
+  - 기존 UI 스레드 순차 `glob`(약 16.6초 프리징)을 32스레드 병렬 `os.scandir` 백그라운드 워커로 전환(2~3초 완료, UI 멈춤 0초)하고, 클릭 즉시 하단 상태바에 `🔍 전체 채팅방 현황 기동 중... [N/M]` 프로그레스바·취소 버튼을 표시.
+  - 스캔된 미완료 날짜 맵(`precomputed_dates`)을 `ParallelAllRoomsDetailWorker`에 그대로 전달해 생성 시작 시 7,000여 건 `has_detail_summary` 재스캔도 제거.
+- **⚡ NAS/SMB 단일 아카이브 고속 백업 및 즉시 취소 (`src/file_storage.py`)**:
+  - `os.scandir` 16스레드 병렬 스캔(약 16초) + DB 4MB 스트림 복사 + 1.5만 개 소형 파일 24스레드 병렬 읽기 → 단일 `files_archive.zip`(`compresslevel=1`) 스트리밍 저장으로 NAS 개별 파일 생성·삭제 메타데이터 락 병목을 제거 (전체 백업 35~40분 → 약 1분대, 취소 시 0.1초 내 즉시 정리).
+  - 기존 폴더형 백업 스냅샷 목록 조회(`get_rooms_in_backup`) 및 전체/채팅방 복원(`restore_from_backup`) 100% 하위 호환 유지.
+
+---
+
+## 이전 버전: v2.9.25 ~ v2.9.22 요약
+
+- **v2.9.25 (2026-12-06)**: 제공자별 동시 호출 상한 `max_concurrency` `2 → 4` 상향(단일 모델 4레인 동시 실행), `ElidedLabel` 기반 하단 상태바 가림 해소, `start_background.ps1` 순수 ASCII 영문화.
+- **v2.9.24 (2026-12-05)**: MiniMax 출력 한도 `131,072` 상향 및 `reasoning_effort="low"`, `CommandCode (deepseek/deepseek-v4.1-flash)` 추가, `finish_reason=="length"` 최대 3회 자동 이어쓰기 및 대용량 대화 분할·병합, 원본 `_full.md` URL 100% 무손실 보강(`ensure_all_raw_urls_in_html`), 깨진 헤딩 태그 보정(`sanitize_heading_tags`).
+- **v2.9.23 (2026-11-20)**: `.env.local` 부재/오류 시에도 정상 기동 보장 + 초기 설정 안내 팝업(`_check_initial_env_setup`) 및 상세 분석 API 키 가드(`_ensure_api_key_or_prompt_settings`).
+- **v2.9.22 (2026-11-20)**: `Database.add_messages()` 범위 1회 조회 + 벌크 `INSERT OR IGNORE` 고속화, `save_daily_original_with_stats()` 1회 읽기 통합, 하단 상태바 영구 숨김 버그 수정.
+
+---
+
+## 이전 버전: v2.9.21
 
 ## 0. 업로드 후속 처리 개선 (v2.9.21)
 

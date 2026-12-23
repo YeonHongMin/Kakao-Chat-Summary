@@ -3,6 +3,28 @@
 형식: [Semantic Versioning](https://semver.org/)에 가깝게 **주.부.패치**로 표기합니다.  
 이전 버전의 상세 히스토리는 `README.md`의 “변경 이력” 절과 `docs/06-tasks.md`를 참고하세요.
 
+## [2.9.26] — 2026-12-24
+
+### 전체 채팅방 일괄 파일 업로드 기능, OpenCode Go 추가 및 아카이브 고속 백업
+
+- 📤 **전체 채팅방 일괄 업로드 추가 (`도구 → 📤 일괄 업로드...`, `Ctrl+Shift+O`)**:
+  - `BatchUploadDialog` 추가: 등록된 모든 채팅방을 한눈에 나열하고, `upload/` 폴더(또는 지정 폴더)에서 채팅방 이름과 가장 비슷한 **최신 대화 내보내기 파일**을 1:1 자동 매칭·선택
+  - 한글 자모(초·중·종성) 분해 유사도 + 기호 정규화(`_` / `-` / `)KakaoTalk_`) + 정확 일치 우선 그리디 배정으로 `러셀올인원 ↔ 리셀올인원`, `바이드코딩대학 ↔ 바이브코딩대학`, `코난샘 ↔ 코난쌤`, `AI네이티브캠프 ↔ AI네이티브` 등 오타·약칭까지 정밀 매칭 (유사 매칭 항목은 `🟡 유사 (%)` 배지로 하이라이트해 확인 유도)
+  - 행별 `[📂 선택]` / `[✖]` 버튼으로 수동 파일 변경·해제, 폴더 변경 및 자동 재매칭 지원, 다수 채팅방 업로드 완료 시 화면을 넘치지 않는 스크롤 결과 다이얼로그 표시
+- 🚀 **OpenCode Go (`opencode-go`) LLM 제공자 추가**: `LLM_PROVIDERS["opencode-go"]` 추가 (`https://opencode.ai/inference/go/openai/v1/chat/completions`, 기본 모델 `deepseek-v4.1-flash`, 1M 컨텍스트, 출력 한도 `131,072`, `reasoning_effort="low"`, `OPENCODE_API_KEY`, 공식 규격 세션 헤더 `x-opencode-session` 및 앱 `User-Agent` 자동 전송)
+- ⚡ **전체 채팅방 상세 분석(`Ctrl+Shift+G`) 기동 멈춤 해소 (`AllRoomsScanWorker`, `FileStorage.scan_all_rooms_date_status`)**:
+  - 기존 UI 스레드 단일 순차 `glob`(약 16.6초 프리징)을 32스레드 병렬 `os.scandir` 비동기 워커로 전환하여 스캔 시간을 **2~3초대**로 단축하고 UI 멈춤을 `0초`로 제거
+  - 클릭 즉시 하단 상태바에 `🔍 전체 채팅방 현황 기동 중... [N/M]` 실시간 진행률 바·취소 버튼 표시, 스캔된 미완료 날짜 맵을 `ParallelAllRoomsDetailWorker`에 그대로 전달해 생성 시작 시 7,000여 건 중복 `stat()` 재스캔도 제거
+- ⚡ **NFS/SMB 백업·취소 속도 대폭 개선 (`FileStorage._collect_dir_files`, `_write_backup_archive_and_db`, `_fast_rmtree`)**:
+  - `Path.rglob("*")` 단일 스레드 집계(NFS 6분 소요)를 `os.scandir` + 16스레드 병렬 스캔(약 16초)으로 교체
+  - DB 파일은 4MB 스트림으로 단독 복사하고, 1.5만여 개 소형 파일(`original`, `summary`, `url`, `detail_summary`)은 24스레드 병렬 읽기로 **단일 `files_archive.zip` 아카이브(`compresslevel=1`)에 스트리밍 저장**하여 NAS 개별 파일 생성·삭제 메타데이터 락 병목을 근본 제거 (전체 백업 35~40분 → **약 1분 내외**, 백업 취소 시 단일 파일 정리로 **0.1초 내 즉시 취소**, 기존 폴더형 백업 목록 조회·복원 100% 하위 호환)
+
+### 버전 표시
+
+- `app.py`, About 다이얼로그, `start_background.ps1` → `2.9.26`
+
+---
+
 ## [2.9.25] — 2026-12-06
 
 ### 병렬 상세 분석 4레인 전면 개방 및 하단 상태바 가림 수정

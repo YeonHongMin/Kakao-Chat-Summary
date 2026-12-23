@@ -19,6 +19,7 @@ file_storage.py - 일별 파일 저장 모듈
 import os
 import re
 import hashlib
+import threading
 from pathlib import Path
 from datetime import datetime, date
 from typing import Callable, Dict, List, Optional, Set, Tuple
@@ -48,6 +49,25 @@ class FileStorage:
         self.summary_dir.mkdir(parents=True, exist_ok=True)
         self.url_dir.mkdir(parents=True, exist_ok=True)
         self.detail_dir.mkdir(parents=True, exist_ok=True)
+
+        # 채팅방별 날짜 목록 인메모리 캐시 (NAS/SMB 반복 스캔 제거)
+        self._dates_cache_lock = threading.Lock()
+        self._orig_dates_cache: Dict[str, List[str]] = {}
+        self._detail_dates_cache: Dict[str, List[str]] = {}
+        self._all_rooms_cache: Optional[List[str]] = None
+
+    def invalidate_room_dates_cache(self, room_name: Optional[str] = None) -> None:
+        """채팅방 날짜 목록 캐시 무효화 (room_name=None이면 전체 초기화)."""
+        with self._dates_cache_lock:
+            if room_name is None:
+                self._orig_dates_cache.clear()
+                self._detail_dates_cache.clear()
+                self._all_rooms_cache = None
+            else:
+                san = self._sanitize_name(room_name)
+                self._orig_dates_cache.pop(san, None)
+                self._detail_dates_cache.pop(san, None)
+                self._all_rooms_cache = None
     
     # ==================== Original (원본 대화) ====================
     
@@ -116,6 +136,7 @@ class FileStorage:
                 return filepath, old_hash, old_hash, old_count, old_count
 
         filepath.write_text(content, encoding='utf-8')
+        self.invalidate_room_dates_cache(room_name)
         return filepath, old_hash, new_hash, old_count, new_count
 
     def save_daily_original(self, room_name: str, date_str: str, messages: List[str]) -> Path:
@@ -191,21 +212,36 @@ class FileStorage:
         
         return messages_by_date
     
-    def get_available_dates(self, room_name: str) -> List[str]:
-        """채팅방의 사용 가능한 날짜 목록."""
-        room_dir = self.original_dir / self._sanitize_name(room_name)
-        if not room_dir.exists():
+    _FULL_DATE_RE = re.compile(r'_(\d{8})_full\.md$')
+    _DETAIL_DATE_RE = re.compile(r'_(\d{8})_detail\.html$')
+
+    @classmethod
+    def _scan_dates_in_dir(cls, target_dir: Path, pattern: re.Pattern) -> List[str]:
+        """os.scandir로 디렉터리 내 날짜 파일 목록을 추가 stat 왕복 없이 고속 추출."""
+        dates: List[str] = []
+        try:
+            with os.scandir(target_dir) as it:
+                for entry in it:
+                    match = pattern.search(entry.name)
+                    if match:
+                        c = match.group(1)
+                        dates.append(f"{c[:4]}-{c[4:6]}-{c[6:8]}")
+        except OSError:
             return []
-        
-        dates = []
-        for filepath in room_dir.glob("*_full.md"):
-            match = re.search(r'_(\d{8})_full\.md$', filepath.name)
-            if match:
-                date_compact = match.group(1)
-                date_str = f"{date_compact[:4]}-{date_compact[4:6]}-{date_compact[6:8]}"
-                dates.append(date_str)
-        
-        return sorted(dates)
+        dates.sort()
+        return dates
+
+    def get_available_dates(self, room_name: str) -> List[str]:
+        """채팅방의 사용 가능한 날짜 목록 (인메모리 캐시 + os.scandir 고속 스캔)."""
+        san = self._sanitize_name(room_name)
+        with self._dates_cache_lock:
+            cached = self._orig_dates_cache.get(san)
+        if cached is not None:
+            return list(cached)
+        dates = self._scan_dates_in_dir(self.original_dir / san, self._FULL_DATE_RE)
+        with self._dates_cache_lock:
+            self._orig_dates_cache[san] = dates
+        return list(dates)
     
     # ==================== Summary (LLM 요약) ====================
     
@@ -269,6 +305,7 @@ class FileStorage:
         filename = f"{self._sanitize_name(room_name)}_{date_compact}_detail.html"
         filepath = room_dir / filename
         filepath.write_text(html_content, encoding='utf-8')
+        self.invalidate_room_dates_cache(room_name)
         return filepath
 
     def load_detail_summary(self, room_name: str, date_str: str) -> Optional[str]:
@@ -318,6 +355,7 @@ class FileStorage:
             backup_path = filepath.with_suffix('.html.bak')
             import shutil
             shutil.move(str(filepath), str(backup_path))
+            self.invalidate_room_dates_cache(room_name)
             print(f"📦 [Backup] 상세 분석 파일 백업됨: {backup_path.name}")
             return True
         return False
@@ -328,34 +366,134 @@ class FileStorage:
         return len(messages)
     
     def get_summarized_dates(self, room_name: str) -> List[str]:
-        """상세 분석이 완료된 날짜 목록 (v2.9.0: detail_summary 기준)."""
-        room_dir = self.detail_dir / self._sanitize_name(room_name)
-        if not room_dir.exists():
-            return []
-
-        dates = []
-        for filepath in room_dir.glob("*_detail.html"):
-            match = re.search(r'_(\d{8})_detail\.html$', filepath.name)
-            if match:
-                date_compact = match.group(1)
-                date_str = f"{date_compact[:4]}-{date_compact[4:6]}-{date_compact[6:8]}"
-                dates.append(date_str)
-
-        return sorted(dates)
+        """상세 분석이 완료된 날짜 목록 (인메모리 캐시 + os.scandir 고속 스캔)."""
+        san = self._sanitize_name(room_name)
+        with self._dates_cache_lock:
+            cached = self._detail_dates_cache.get(san)
+        if cached is not None:
+            return list(cached)
+        dates = self._scan_dates_in_dir(self.detail_dir / san, self._DETAIL_DATE_RE)
+        with self._dates_cache_lock:
+            self._detail_dates_cache[san] = dates
+        return list(dates)
     
     # ==================== 채팅방 관리 ====================
     
     def get_all_rooms(self) -> List[str]:
-        """모든 채팅방 목록 (original, detail_summary, url 디렉터리 스캔)."""
+        """모든 채팅방 목록 (인메모리 캐시 + 병렬 os.scandir)."""
+        with self._dates_cache_lock:
+            if self._all_rooms_cache is not None:
+                return list(self._all_rooms_cache)
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _list_dirs(scan_dir: Path) -> List[str]:
+            names: List[str] = []
+            try:
+                with os.scandir(scan_dir) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False):
+                            names.append(entry.name)
+            except OSError:
+                pass
+            return names
+
+        roots = [self.original_dir, self.detail_dir, self.url_dir, self.summary_dir]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            results = list(pool.map(_list_dirs, roots))
+
         rooms = set()
+        for lst in results:
+            rooms.update(lst)
+        sorted_rooms = sorted(rooms)
+        with self._dates_cache_lock:
+            self._all_rooms_cache = sorted_rooms
+        return list(sorted_rooms)
 
-        for scan_dir in [self.original_dir, self.detail_dir, self.url_dir, self.summary_dir]:
-            if scan_dir.exists():
-                for d in scan_dir.iterdir():
-                    if d.is_dir():
-                        rooms.add(d.name)
+    def scan_all_rooms_date_status(
+        self,
+        extra_room_names: Optional[List[str]] = None,
+        progress_callback: Optional[Callable[[int, int, str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        max_workers: int = 12,
+    ) -> Dict[str, Tuple[int, List[str]]]:
+        """전체 채팅방의 (전체 일수, 미완료 날짜 리스트)를 캐시 우선 + 멀티스레드 os.scandir로 고속 집계."""
+        from concurrent.futures import ThreadPoolExecutor, as_completed
 
-        return sorted(rooms)
+        file_rooms = self.get_all_rooms()
+        all_rooms = sorted(set(file_rooms) | set(extra_room_names or []))
+        if not all_rooms:
+            return {}
+
+        if cancel_check and cancel_check():
+            return {}
+
+        total = len(all_rooms)
+        orig_sets: Dict[str, set] = {}
+        done_sets: Dict[str, set] = {}
+        missing_jobs: List[Tuple[str, str]] = []
+        pending_parts: Dict[str, int] = {}
+        completed_rooms = 0
+
+        with self._dates_cache_lock:
+            for rn in all_rooms:
+                san = self._sanitize_name(rn)
+                c_orig = self._orig_dates_cache.get(san)
+                c_done = self._detail_dates_cache.get(san)
+                need_cnt = 0
+                if c_orig is not None:
+                    orig_sets[rn] = set(c_orig)
+                else:
+                    missing_jobs.append((rn, "orig"))
+                    need_cnt += 1
+                if c_done is not None:
+                    done_sets[rn] = set(c_done)
+                else:
+                    missing_jobs.append((rn, "detail"))
+                    need_cnt += 1
+                pending_parts[rn] = need_cnt
+                if need_cnt == 0:
+                    completed_rooms += 1
+
+        if missing_jobs:
+            def _scan_part(job: Tuple[str, str]) -> Tuple[str, str, List[str]]:
+                rn, kind = job
+                if cancel_check and cancel_check():
+                    return rn, kind, []
+                san = self._sanitize_name(rn)
+                if kind == "orig":
+                    return rn, kind, self._scan_dates_in_dir(self.original_dir / san, self._FULL_DATE_RE)
+                return rn, kind, self._scan_dates_in_dir(self.detail_dir / san, self._DETAIL_DATE_RE)
+
+            workers = min(max_workers, max(1, len(missing_jobs)))
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                futures = [pool.submit(_scan_part, job) for job in missing_jobs]
+                for fut in as_completed(futures):
+                    if cancel_check and cancel_check():
+                        return {}
+                    rn, kind, date_list = fut.result()
+                    san = self._sanitize_name(rn)
+                    with self._dates_cache_lock:
+                        if kind == "orig":
+                            self._orig_dates_cache[san] = date_list
+                        else:
+                            self._detail_dates_cache[san] = date_list
+                    if kind == "orig":
+                        orig_sets[rn] = set(date_list)
+                    else:
+                        done_sets[rn] = set(date_list)
+                    pending_parts[rn] -= 1
+                    if pending_parts[rn] == 0:
+                        completed_rooms += 1
+                        if progress_callback:
+                            progress_callback(completed_rooms, total, rn)
+        elif progress_callback:
+            progress_callback(total, total, all_rooms[-1])
+
+        return {
+            rn: (len(orig_sets[rn]), sorted(orig_sets[rn] - done_sets[rn]))
+            for rn in all_rooms
+        }
     
     def get_room_stats(self, room_name: str) -> Dict:
         """채팅방 통계 (v2.9.0: 상세 분석 기준)."""
@@ -491,6 +629,7 @@ class FileStorage:
         safe_name = self._sanitize_name(room_name)
         (self.original_dir / safe_name).mkdir(parents=True, exist_ok=True)
         (self.summary_dir / safe_name).mkdir(parents=True, exist_ok=True)
+        self.invalidate_room_dates_cache(room_name)
     
     # ==================== 내부 헬퍼 메서드 ====================
     
@@ -709,98 +848,239 @@ class FileStorage:
     # ==================== 백업 기능 ====================
 
     @staticmethod
-    def _collect_dir_files(src_dir: Path, dst_dir: Path) -> List[Tuple[Path, Path]]:
-        """src_dir 아래 파일을 (원본, 대상) 목록으로 수집."""
-        if not src_dir.exists():
-            return []
-        pairs: List[Tuple[Path, Path]] = []
-        for src_file in src_dir.rglob("*"):
-            if src_file.is_file():
-                pairs.append((src_file, dst_dir / src_file.relative_to(src_dir)))
-        return pairs
-
-    def _copy_backup_files(
-        self,
-        jobs: List[Tuple[Path, Path]],
-        progress_callback: Optional[Callable[[int, str], None]] = None,
-        cancel_check: Optional[Callable[[], bool]] = None,
-        start_pct: int = 5,
-        end_pct: int = 100,
-    ) -> None:
-        """파일 목록을 복사하며 진행률을 보고한다."""
+    def _fast_rmtree(target_dir: Path) -> None:
+        """대량 소형 파일이 들어 있는 디렉터리를 멀티스레드로 고속 삭제한다 (NFS 취소 지연 방지)."""
         import shutil
+        from concurrent.futures import ThreadPoolExecutor
 
-        total = len(jobs)
-        if total == 0:
-            if progress_callback:
-                progress_callback(end_pct, "복사할 파일이 없습니다")
+        if not target_dir.exists():
             return
 
-        last_pct = -1
+        files_to_remove: List[str] = []
+        dirs_to_remove: List[str] = []
+        stack = [str(target_dir)]
+        while stack:
+            cur = stack.pop()
+            dirs_to_remove.append(cur)
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        else:
+                            files_to_remove.append(entry.path)
+            except OSError:
+                continue
+
+        if files_to_remove:
+            def _unlink_safe(p: str) -> None:
+                try:
+                    os.unlink(p)
+                except OSError:
+                    pass
+
+            with ThreadPoolExecutor(max_workers=min(24, len(files_to_remove))) as pool:
+                list(pool.map(_unlink_safe, files_to_remove))
+
+        shutil.rmtree(target_dir, ignore_errors=True)
+
+    @staticmethod
+    def _collect_dir_files(src_dir: Path, dst_dir: Path) -> List[Tuple[Path, Path]]:
+        """src_dir 아래 파일을 os.scandir + 멀티스레드로 고속 수집 (NFS/SMB 개별 stat 왕복 최소화)."""
+        if not src_dir.exists():
+            return []
+
+        from concurrent.futures import ThreadPoolExecutor
+
+        def _scan_subtree(s_root: str, d_root: str) -> List[Tuple[Path, Path]]:
+            local_pairs: List[Tuple[Path, Path]] = []
+            stack = [(s_root, d_root)]
+            while stack:
+                cur_s, cur_d = stack.pop()
+                try:
+                    with os.scandir(cur_s) as it:
+                        for entry in it:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append((entry.path, os.path.join(cur_d, entry.name)))
+                            elif entry.is_file(follow_symlinks=False):
+                                local_pairs.append((Path(entry.path), Path(os.path.join(cur_d, entry.name))))
+                except OSError:
+                    continue
+            return local_pairs
+
+        top_subdirs: List[Tuple[str, str]] = []
+        root_files: List[Tuple[Path, Path]] = []
+        src_str = str(src_dir)
+        dst_str = str(dst_dir)
+
+        try:
+            with os.scandir(src_str) as it:
+                for entry in it:
+                    if entry.is_dir(follow_symlinks=False):
+                        top_subdirs.append((entry.path, os.path.join(dst_str, entry.name)))
+                    elif entry.is_file(follow_symlinks=False):
+                        root_files.append((Path(entry.path), Path(os.path.join(dst_str, entry.name))))
+        except OSError:
+            return []
+
+        if not top_subdirs:
+            return root_files
+
+        pairs: List[Tuple[Path, Path]] = list(root_files)
+        workers = min(16, len(top_subdirs))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            for sub_pairs in pool.map(lambda args: _scan_subtree(*args), top_subdirs):
+                pairs.extend(sub_pairs)
+        return pairs
+
+    _BACKUP_ARCHIVE_NAME = "files_archive.zip"
+
+    def _write_backup_archive_and_db(
+        self,
+        backup_dir: Path,
+        db_jobs: List[Tuple[Path, Path]],
+        archive_jobs: List[Tuple[Path, str]],
+        progress_callback: Optional[Callable[[int, str], None]] = None,
+        cancel_check: Optional[Callable[[], bool]] = None,
+        start_pct: int = 8,
+        end_pct: int = 100,
+        max_workers: int = 24,
+    ) -> None:
+        """DB 파일(4MB 버퍼 복사) + 수만 개 소형 파일을 24스레드 병렬 읽기 → 단일 ZIP 스트리밍으로 저장한다.
+
+        NAS/SMB에서 15,000+개 소형 파일을 개별 생성/삭제할 때 발생하는 메타데이터 락(30~40분 지연)을
+        단일 아카이브 파일(files_archive.zip) 1개 쓰기로 대체하여 백업과 취소 모두 극적으로 단축한다.
+        """
+        import shutil
+        import time
+        import zipfile
+        from concurrent.futures import ThreadPoolExecutor
+
+        total = len(db_jobs) + len(archive_jobs)
+        if total == 0:
+            if progress_callback:
+                progress_callback(end_pct, "백업할 파일이 없습니다")
+            return
+
+        if cancel_check and cancel_check():
+            raise BackupCancelled()
+
+        done_count = 0
         span = max(end_pct - start_pct, 1)
-        for i, (src_file, dst_file) in enumerate(jobs, 1):
+
+        # 1) 대용량 DB 파일 단독 스트림 복사 (4MB 버퍼)
+        for src_f, dst_f in db_jobs:
             if cancel_check and cancel_check():
                 raise BackupCancelled()
-            dst_file.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(src_file, dst_file)
-            pct = start_pct + int(i * span / total)
-            if progress_callback and (pct != last_pct or i == total or i % 20 == 0):
-                last_pct = pct
-                progress_callback(min(pct, end_pct), f"복사 중... ({i}/{total})")
-    
+            dst_f.parent.mkdir(parents=True, exist_ok=True)
+            if progress_callback:
+                progress_callback(start_pct, f"DB 파일 백업 중... ({src_f.name})")
+            with open(src_f, "rb") as fsrc, open(dst_f, "wb") as fdst:
+                shutil.copyfileobj(fsrc, fdst, length=4 * 1024 * 1024)
+            done_count += 1
+
+        if not archive_jobs:
+            if progress_callback:
+                progress_callback(end_pct, f"백업 완료 ({done_count:,}/{total:,})")
+            return
+
+        # 2) 소형 텍스트/HTML 파일을 128개 슬라이딩 배치 × 24스레드 병렬 읽기 → 단일 ZIP 연속 쓰기 (메모리 ~4MB 이하 유지)
+        zip_path = backup_dir / self._BACKUP_ARCHIVE_NAME
+        batch_size = 128
+        workers = min(max_workers, batch_size, max(1, len(archive_jobs)))
+        last_emit_time = 0.0
+        last_pct = -1
+
+        def _read_one(item: Tuple[Path, str]) -> Tuple[str, Optional[bytes]]:
+            s_path, arcname = item
+            try:
+                return arcname, s_path.read_bytes()
+            except OSError:
+                return arcname, None
+
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            with zipfile.ZipFile(
+                zip_path, mode="w", compression=zipfile.ZIP_DEFLATED, compresslevel=1
+            ) as zf:
+                for b_start in range(0, len(archive_jobs), batch_size):
+                    if cancel_check and cancel_check():
+                        raise BackupCancelled()
+                    batch = archive_jobs[b_start:b_start + batch_size]
+                    for arcname, data in pool.map(_read_one, batch):
+                        if cancel_check and cancel_check():
+                            raise BackupCancelled()
+                        if data is not None:
+                            zf.writestr(arcname, data)
+                        done_count += 1
+
+                    pct = start_pct + int(done_count * span / total)
+                    now = time.monotonic()
+                    if progress_callback and (
+                        done_count == total
+                        or (pct != last_pct and now - last_emit_time >= 0.12)
+                        or (now - last_emit_time >= 0.25)
+                    ):
+                        last_pct = pct
+                        last_emit_time = now
+                        progress_callback(
+                            min(pct, end_pct),
+                            f"고속 아카이브 백업 중... ({done_count:,}/{total:,})"
+                        )
+
     def create_full_backup(
         self,
         progress_callback: Optional[Callable[[int, str], None]] = None,
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Optional[Path]:
         """
-        전체 백업 생성 (타임스탬프 디렉터리).
-        
-        백업 대상:
-        - data/db/chat_history.db
-        - data/original/ (전체)
-        - data/summary/ (전체)
-        - data/url/ (전체)
-        - data/detail_summary/ (전체)
-        
-        Returns:
-            백업 디렉터리 경로 (성공 시) 또는 None (실패 시)
+        전체 백업 생성 (타임스탬프 디렉터리: db/chat_history.db + files_archive.zip).
         """
-        import shutil
         from datetime import datetime
-        
-        # 백업 디렉터리 생성: data/backup/YYYYMMDD_HHMMSS/
+
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_dir = self.base_dir / "backup" / timestamp
         backup_dir.mkdir(parents=True, exist_ok=True)
-        
+
         try:
             if progress_callback:
-                progress_callback(2, "백업 대상 파일 집계 중...")
+                progress_callback(2, "백업 대상 파일 고속 스캔 중...")
 
-            jobs: List[Tuple[Path, Path]] = []
-
+            db_jobs: List[Tuple[Path, Path]] = []
             from db.database import resolve_chat_db_path
 
             db_source = Path(resolve_chat_db_path())
             if db_source.exists():
                 db_backup_dir = backup_dir / "db"
-                jobs.append((db_source, db_backup_dir / "chat_history.db"))
+                db_jobs.append((db_source, db_backup_dir / "chat_history.db"))
                 wal_source = db_source.parent / "chat_history.db-wal"
                 if wal_source.exists():
-                    jobs.append((wal_source, db_backup_dir / "chat_history.db-wal"))
+                    db_jobs.append((wal_source, db_backup_dir / "chat_history.db-wal"))
                 shm_source = db_source.parent / "chat_history.db-shm"
                 if shm_source.exists():
-                    jobs.append((shm_source, db_backup_dir / "chat_history.db-shm"))
+                    db_jobs.append((shm_source, db_backup_dir / "chat_history.db-shm"))
 
-            jobs.extend(self._collect_dir_files(self.original_dir, backup_dir / "original"))
-            jobs.extend(self._collect_dir_files(self.summary_dir, backup_dir / "summary"))
-            jobs.extend(self._collect_dir_files(self.url_dir, backup_dir / "url"))
-            if self.detail_dir.exists() and any(self.detail_dir.iterdir()):
-                jobs.extend(self._collect_dir_files(self.detail_dir, backup_dir / "detail_summary"))
+            archive_jobs: List[Tuple[Path, str]] = []
+            for subdir_name, src_root in (
+                ("original", self.original_dir),
+                ("summary", self.summary_dir),
+                ("url", self.url_dir),
+                ("detail_summary", self.detail_dir),
+            ):
+                if cancel_check and cancel_check():
+                    raise BackupCancelled()
+                if src_root.exists():
+                    pairs = self._collect_dir_files(src_root, Path(subdir_name))
+                    for src_f, rel_dst in pairs:
+                        archive_jobs.append((src_f, rel_dst.as_posix()))
 
-            self._copy_backup_files(
-                jobs, progress_callback, cancel_check, start_pct=5, end_pct=100
+            self._write_backup_archive_and_db(
+                backup_dir,
+                db_jobs,
+                archive_jobs,
+                progress_callback=progress_callback,
+                cancel_check=cancel_check,
+                start_pct=8,
+                end_pct=100,
             )
 
             print(f"✅ 백업 완료: {backup_dir}")
@@ -808,14 +1088,13 @@ class FileStorage:
 
         except BackupCancelled:
             if backup_dir.exists():
-                shutil.rmtree(backup_dir, ignore_errors=True)
+                self._fast_rmtree(backup_dir)
             raise
-            
+
         except Exception as e:
             print(f"❌ 백업 실패: {e}")
-            # 실패 시 부분 백업 디렉터리 삭제
             if backup_dir.exists():
-                shutil.rmtree(backup_dir, ignore_errors=True)
+                self._fast_rmtree(backup_dir)
             return None
     
     def get_backup_list(self, calculate_size: bool = False) -> List[Dict]:
@@ -869,42 +1148,40 @@ class FileStorage:
         cancel_check: Optional[Callable[[], bool]] = None,
     ) -> Optional[Path]:
         """
-        개별 채팅방 백업.
-        
-        Args:
-            room_name: 채팅방 이름
-        
-        Returns:
-            백업 디렉터리 경로 (성공 시) 또는 None (실패 시)
+        개별 채팅방 백업 (단일 files_archive.zip 기반 고속 백업).
         """
-        import shutil
         from datetime import datetime
-        
+
         sanitized = self._sanitize_name(room_name)
         timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
         backup_dir = self.base_dir / "backup" / f"{timestamp}_{sanitized}"
         backup_dir.mkdir(parents=True, exist_ok=True)
-        
+
         try:
             if progress_callback:
-                progress_callback(2, "백업 대상 파일 집계 중...")
+                progress_callback(2, "백업 대상 파일 고속 스캔 중...")
 
-            jobs: List[Tuple[Path, Path]] = []
-            jobs.extend(self._collect_dir_files(
-                self.original_dir / sanitized, backup_dir / "original" / sanitized
-            ))
-            jobs.extend(self._collect_dir_files(
-                self.summary_dir / sanitized, backup_dir / "summary" / sanitized
-            ))
-            jobs.extend(self._collect_dir_files(
-                self.url_dir / sanitized, backup_dir / "url" / sanitized
-            ))
-            jobs.extend(self._collect_dir_files(
-                self.detail_dir / sanitized, backup_dir / "detail_summary" / sanitized
-            ))
+            archive_jobs: List[Tuple[Path, str]] = []
+            for subdir_name, src_root in (
+                ("original", self.original_dir),
+                ("summary", self.summary_dir),
+                ("url", self.url_dir),
+                ("detail_summary", self.detail_dir),
+            ):
+                room_src = src_root / sanitized
+                if room_src.exists():
+                    pairs = self._collect_dir_files(room_src, Path(subdir_name) / sanitized)
+                    for src_f, rel_dst in pairs:
+                        archive_jobs.append((src_f, rel_dst.as_posix()))
 
-            self._copy_backup_files(
-                jobs, progress_callback, cancel_check, start_pct=5, end_pct=100
+            self._write_backup_archive_and_db(
+                backup_dir,
+                [],
+                archive_jobs,
+                progress_callback=progress_callback,
+                cancel_check=cancel_check,
+                start_pct=5,
+                end_pct=100,
             )
 
             print(f"✅ 채팅방 백업 완료: {backup_dir}")
@@ -912,51 +1189,51 @@ class FileStorage:
 
         except BackupCancelled:
             if backup_dir.exists():
-                shutil.rmtree(backup_dir, ignore_errors=True)
+                self._fast_rmtree(backup_dir)
             raise
-            
+
         except Exception as e:
             print(f"❌ 채팅방 백업 실패: {e}")
             if backup_dir.exists():
-                shutil.rmtree(backup_dir, ignore_errors=True)
+                self._fast_rmtree(backup_dir)
             return None
-    
+
     def get_rooms_in_backup(self, backup_path: Path) -> List[str]:
         """
-        백업 디렉터리에 포함된 채팅방 목록 조회.
-        
-        Args:
-            backup_path: 백업 디렉터리 경로
-        
-        Returns:
-            채팅방 이름 목록
+        백업 디렉터리에 포함된 채팅방 목록 조회 (신규 files_archive.zip 및 기존 폴더 백업 모두 지원).
         """
+        import zipfile
+
         rooms = set()
-        
-        # original, summary, url, detail_summary 디렉터리에서 채팅방 찾기
+        zip_file = backup_path / self._BACKUP_ARCHIVE_NAME
+        if zip_file.exists():
+            try:
+                with zipfile.ZipFile(zip_file, "r") as zf:
+                    for name in zf.namelist():
+                        parts = name.split("/")
+                        if len(parts) >= 3 and parts[0] in ("original", "summary", "url", "detail_summary") and parts[1]:
+                            rooms.add(parts[1])
+            except Exception:
+                pass
+
+        # 레거시 폴더형 백업 호환
         for subdir in ['original', 'summary', 'url', 'detail_summary']:
             subdir_path = backup_path / subdir
             if subdir_path.exists():
                 for room_dir in subdir_path.iterdir():
                     if room_dir.is_dir():
                         rooms.add(room_dir.name)
-        
+
         return sorted(rooms)
-    
+
     def restore_from_backup(self, backup_path: Path, room_name: Optional[str] = None) -> bool:
         """
-        백업에서 복원.
-        
-        Args:
-            backup_path: 백업 디렉터리 경로
-            room_name: 특정 채팅방만 복원 (None이면 전체 복원)
-        
-        Returns:
-            성공 여부
+        백업에서 복원 (신규 files_archive.zip 아카이브 및 기존 폴더형 백업 모두 호환).
         """
         import shutil
-        
-        # 백업 디렉터리명 → 속성 매핑
+        import zipfile
+        from concurrent.futures import ThreadPoolExecutor
+
         _dir_map = {
             'original': self.original_dir,
             'summary': self.summary_dir,
@@ -964,56 +1241,107 @@ class FileStorage:
             'detail_summary': self.detail_dir,
         }
 
+        zip_file = backup_path / self._BACKUP_ARCHIVE_NAME
+
         try:
-            if room_name:
-                # 개별 채팅방 복원
-                sanitized = self._sanitize_name(room_name)
-
-                for subdir, base_dir in _dir_map.items():
-                    src = backup_path / subdir / sanitized
-                    if src.exists():
-                        dst = base_dir / sanitized
-                        if dst.exists():
-                            shutil.rmtree(dst)
-                        shutil.copytree(src, dst)
-
-                print(f"✅ 채팅방 복원 완료: {room_name}")
-            else:
-                # 전체 복원
-                for subdir, base_dir in _dir_map.items():
-                    src = backup_path / subdir
-                    if src.exists():
+            if zip_file.exists():
+                # 신규 ZIP 아카이브 백업 복원
+                sanitized = self._sanitize_name(room_name) if room_name else None
+                if sanitized:
+                    for base_dir in _dir_map.values():
+                        dst_room = base_dir / sanitized
+                        if dst_room.exists():
+                            self._fast_rmtree(dst_room)
+                else:
+                    for base_dir in _dir_map.values():
                         if base_dir.exists():
-                            shutil.rmtree(base_dir)
-                        shutil.copytree(src, base_dir)
-                
-                # DB 복원 (메인 파일 + WAL/SHM을 세트로 교체)
-                from db.database import resolve_chat_db_path
+                            self._fast_rmtree(base_dir)
+                        base_dir.mkdir(parents=True, exist_ok=True)
 
-                db_src = backup_path / "db" / "chat_history.db"
-                if db_src.exists():
-                    db_dst = Path(resolve_chat_db_path())
-                    db_dir = db_dst.parent
-                    db_dir.mkdir(parents=True, exist_ok=True)
+                extract_items: List[Tuple[Path, bytes]] = []
+                unique_parents: set = set()
 
-                    for suffix in ("", "-wal", "-shm"):
-                        leftover = db_dir / f"{db_dst.name}{suffix}"
-                        if leftover.exists():
-                            try:
-                                leftover.unlink()
-                            except Exception:
-                                pass
+                with zipfile.ZipFile(zip_file, "r") as zf:
+                    for info in zf.infolist():
+                        if info.is_dir():
+                            continue
+                        parts = info.filename.split("/")
+                        if len(parts) < 2 or parts[0] not in _dir_map:
+                            continue
+                        if sanitized and (len(parts) < 3 or parts[1] != sanitized):
+                            continue
+                        target_base = _dir_map[parts[0]]
+                        dst_path = target_base.joinpath(*parts[1:])
+                        unique_parents.add(str(dst_path.parent))
+                        extract_items.append((dst_path, zf.read(info.filename)))
 
-                    shutil.copy2(db_src, db_dst)
-                    for suffix in ("-wal", "-shm"):
-                        aux_src = backup_path / "db" / f"chat_history.db{suffix}"
-                        if aux_src.exists():
-                            shutil.copy2(aux_src, db_dir / f"{db_dst.name}{suffix}")
-                
-                print(f"✅ 전체 복원 완료: {backup_path}")
-            
+                        if len(extract_items) >= 256:
+                            for p_str in unique_parents:
+                                os.makedirs(p_str, exist_ok=True)
+                            unique_parents.clear()
+                            with ThreadPoolExecutor(max_workers=16) as pool:
+                                list(pool.map(lambda it: it[0].write_bytes(it[1]), extract_items))
+                            extract_items.clear()
+
+                if extract_items:
+                    for p_str in unique_parents:
+                        os.makedirs(p_str, exist_ok=True)
+                    with ThreadPoolExecutor(max_workers=16) as pool:
+                        list(pool.map(lambda it: it[0].write_bytes(it[1]), extract_items))
+
+                if room_name:
+                    self.invalidate_room_dates_cache(room_name)
+                    print(f"✅ 채팅방 복원 완료: {room_name}")
+                    return True
+            else:
+                # 레거시 폴더형 백업 복원
+                if room_name:
+                    sanitized = self._sanitize_name(room_name)
+                    for subdir, base_dir in _dir_map.items():
+                        src = backup_path / subdir / sanitized
+                        if src.exists():
+                            dst = base_dir / sanitized
+                            if dst.exists():
+                                self._fast_rmtree(dst)
+                            shutil.copytree(src, dst)
+                    self.invalidate_room_dates_cache(room_name)
+                    print(f"✅ 채팅방 복원 완료: {room_name}")
+                    return True
+                else:
+                    for subdir, base_dir in _dir_map.items():
+                        src = backup_path / subdir
+                        if src.exists():
+                            if base_dir.exists():
+                                self._fast_rmtree(base_dir)
+                            shutil.copytree(src, base_dir)
+
+            # 전체 복원 시 DB 복원 (메인 파일 + WAL/SHM을 세트로 교체)
+            from db.database import resolve_chat_db_path
+
+            db_src = backup_path / "db" / "chat_history.db"
+            if db_src.exists():
+                db_dst = Path(resolve_chat_db_path())
+                db_dir = db_dst.parent
+                db_dir.mkdir(parents=True, exist_ok=True)
+
+                for suffix in ("", "-wal", "-shm"):
+                    leftover = db_dir / f"{db_dst.name}{suffix}"
+                    if leftover.exists():
+                        try:
+                            leftover.unlink()
+                        except Exception:
+                            pass
+
+                shutil.copy2(db_src, db_dst)
+                for suffix in ("-wal", "-shm"):
+                    aux_src = backup_path / "db" / f"chat_history.db{suffix}"
+                    if aux_src.exists():
+                        shutil.copy2(aux_src, db_dir / f"{db_dst.name}{suffix}")
+
+            self.invalidate_room_dates_cache()
+            print(f"✅ 전체 복원 완료: {backup_path}")
             return True
-            
+
         except Exception as e:
             print(f"❌ 복원 실패: {e}")
             return False

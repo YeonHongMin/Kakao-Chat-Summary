@@ -9,6 +9,7 @@ detail_prompt.py - 상세 분석 요약 프롬프트 및 HTML 템플릿
 import re
 import time
 import json
+import uuid
 import logging
 import threading
 from datetime import datetime
@@ -789,6 +790,7 @@ def _post_chat_completion_once(
     max_retries = 3
     retry_delay = 2
     stripped_reasoning_param = False
+    stripped_temperature_param = False
 
     for attempt in range(max_retries):
         if _is_cancelled(cancel_event):
@@ -820,26 +822,39 @@ def _post_chat_completion_once(
 
             elapsed = time.time() - request_start
 
-            # reasoning_effort 파라미터를 지원하지 않는 게이트웨이/버전일 경우 제거 후 즉시 재시도
-            if (
-                response.status_code == 400
-                and "reasoning_effort" in payload
-                and not stripped_reasoning_param
-                and ("reasoning" in response.text.lower() or "extra_forbidden" in response.text.lower() or "unknown" in response.text.lower())
-            ):
-                logger.warning(f"{log_prefix} [Detail/{provider_info.name}] reasoning_effort 파라미터 제외 후 즉시 재시도")
-                payload.pop("reasoning_effort", None)
-                stripped_reasoning_param = True
-                response = _post_with_cancel(
-                    provider_info.api_url,
-                    cancel_event,
-                    headers=headers,
-                    json=payload,
-                    timeout=(60, config.api_timeout),
-                )
-                if response is None:
-                    return {"success": False, "error": "취소됨", "cancelled": True}
-                elapsed = time.time() - request_start
+            # reasoning_effort / temperature 파라미터를 지원하지 않는 모델·게이트웨이일 경우 제거 후 즉시 재시도
+            if response.status_code == 400:
+                lower_body = response.text.lower()
+                retried_400 = False
+                if (
+                    "reasoning_effort" in payload
+                    and not stripped_reasoning_param
+                    and ("reasoning" in lower_body or "extra_forbidden" in lower_body or "unknown" in lower_body)
+                ):
+                    logger.warning(f"{log_prefix} [Detail/{provider_info.name}] reasoning_effort 파라미터 제외 후 즉시 재시도")
+                    payload.pop("reasoning_effort", None)
+                    stripped_reasoning_param = True
+                    retried_400 = True
+                if (
+                    "temperature" in payload
+                    and not stripped_temperature_param
+                    and "temperature" in lower_body
+                ):
+                    logger.warning(f"{log_prefix} [Detail/{provider_info.name}] temperature 파라미터 제외 후 즉시 재시도")
+                    payload.pop("temperature", None)
+                    stripped_temperature_param = True
+                    retried_400 = True
+                if retried_400:
+                    response = _post_with_cancel(
+                        provider_info.api_url,
+                        cancel_event,
+                        headers=headers,
+                        json=payload,
+                        timeout=(60, config.api_timeout),
+                    )
+                    if response is None:
+                        return {"success": False, "error": "취소됨", "cancelled": True}
+                    elapsed = time.time() - request_start
 
             if response.status_code == 200:
                 try:
@@ -898,8 +913,11 @@ def _post_chat_completion_once(
                 retry_delay *= 2
                 continue
             else:
-                error_msg = f"API Error {response.status_code}: {response.text[:200]}"
-                logger.info(f"{log_prefix} [Detail/{provider_info.name}] ❌ 실패 ({elapsed:.0f}초): API Error {response.status_code}")
+                snippet = response.text[:200].replace("\n", " ").strip()
+                error_msg = f"API Error {response.status_code}: {snippet}"
+                logger.info(
+                    f"{log_prefix} [Detail/{provider_info.name}] ❌ 실패 ({elapsed:.0f}초): API Error {response.status_code} ({snippet[:140]})"
+                )
                 return {"success": False, "error": error_msg}
 
         except (requests.exceptions.Timeout, requests.exceptions.ConnectionError, requests.exceptions.ChunkedEncodingError) as e:
@@ -1053,11 +1071,17 @@ def call_detail_llm(text: str, room_name: str, date_str: str,
     if _is_cancelled(cancel_event):
         return {"success": False, "error": "취소됨", "cancelled": True}
 
-    headers = {"Content-Type": "application/json"}
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": "kakao-chat-summary/2.9.26",
+    }
     if provider == "mimo":
         headers["api-key"] = api_key
     else:
         headers["Authorization"] = f"Bearer {api_key}"
+    if provider == "opencode-go":
+        # OpenCode Go 공식 규격: 라우팅 및 프롬프트 캐싱을 위해 대화 단위 x-opencode-session 필수
+        headers["x-opencode-session"] = str(uuid.uuid4())
 
     # 단일 패스 최대 문자 수 결정 (컨텍스트 상한 및 출력 안정성 동시 고려 — 잘라버리는 대신 분할 요약 수행)
     chunk_limit = _SINGLE_PASS_CHAR_LIMIT

@@ -92,6 +92,7 @@ _KILO_MAX_TOKENS = int(os.getenv("KILO_MAX_TOKENS", "30000"))
 _MIMO_MAX_TOKENS = int(os.getenv("MIMO_MAX_TOKENS", "32768"))
 _DEEPSEEK_MAX_TOKENS = int(os.getenv("DEEPSEEK_MAX_TOKENS", "131072"))
 _COMMANDCODE_MAX_TOKENS = int(os.getenv("COMMANDCODE_MAX_TOKENS", "131072"))
+_OPENCODE_GO_MAX_TOKENS = int(os.getenv("OPENCODE_GO_MAX_TOKENS", "131072"))
 
 
 # 지원하는 LLM 제공자 목록
@@ -198,6 +199,19 @@ LLM_PROVIDERS: Dict[str, LLMProvider] = {
             str(_input_chars_from_context(1_000_000, _COMMANDCODE_MAX_TOKENS)),
         )),
     ),
+    "opencode-go": LLMProvider(
+        name="OpenCode Go",
+        api_url=os.getenv("OPENCODE_GO_BASE_URL", "https://opencode.ai/inference/go/openai/v1").rstrip("/") + "/chat/completions",
+        model=os.getenv("OPENCODE_GO_MODEL", "deepseek-v4.1-flash"),
+        env_key="OPENCODE_API_KEY",
+        max_tokens=_OPENCODE_GO_MAX_TOKENS,
+        reasoning_effort=os.getenv("OPENCODE_GO_REASONING_EFFORT", "low"),
+        # OpenCode Go (opencode.ai/inference/go/openai/v1): 기본 deepseek-v4.1-flash (1M context, 384K output)
+        max_input_chars=int(os.getenv(
+            "OPENCODE_GO_MAX_INPUT_CHARS",
+            str(_input_chars_from_context(1_000_000, _OPENCODE_GO_MAX_TOKENS)),
+        )),
+    ),
     "mimo": LLMProvider(
         name="Xiaomi MiMo",
         api_url=_resolve_mimo_api_url(),
@@ -275,6 +289,8 @@ class Config:
             key = self._api_keys[provider]
             return None if self._is_placeholder(key) else key
         key = os.getenv(provider_info.env_key)
+        if self._is_placeholder(key) and provider == "opencode-go":
+            key = os.getenv("OPENCODE_GO_API_KEY")
         return None if self._is_placeholder(key) else key
 
     def has_any_api_key(self) -> bool:

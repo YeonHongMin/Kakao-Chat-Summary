@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    KakaoTalk Chat Summary background launcher (v2.9.25)
+    KakaoTalk Chat Summary background launcher (v2.9.26)
 
 .DESCRIPTION
     Launches the GUI app in the background via pythonw (detached from terminal/IDE).
@@ -16,7 +16,7 @@ $ErrorActionPreference = "Stop"
 $projectRoot = $PSScriptRoot
 Set-Location $projectRoot
 
-Write-Output "[START] Launching KakaoTalk Chat Summary (v2.9.25) in background..."
+Write-Output "[START] Launching KakaoTalk Chat Summary (v2.9.26) in background..."
 
 # Check required Python packages
 python -c "import PySide6, sqlalchemy, hanja" 2>$null

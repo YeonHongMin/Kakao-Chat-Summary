@@ -1,6 +1,6 @@
 # 💬 카카오톡 대화 분석기 (KakaoTalk Chat Summarizer)
 
-> **v2.9.25** | 최종 업데이트: 2026-12-06
+> **v2.9.26** | 최종 업데이트: 2026-12-24
 
 카카오톡 대화 내보내기 파일을 AI(LLM)를 활용하여 날짜별로 **상세 분석 HTML**을 생성하는 **데스크톱 GUI 애플리케이션**입니다.
 
@@ -8,8 +8,9 @@
 
 - 🖥️ **데스크톱 GUI**: PySide6 기반 네이티브 앱 (카카오톡 스타일 UI)
 - 🔍 **상세 분석 HTML**: 토픽별 심층 분석(같은 주제만 묶음) + 본문 🔗 + URL 모음 + 감정 분석을 다크 테마 HTML로 생성
-- 🤖 **다중 LLM 지원**: GLM, OpenAI, MiniMax, **DeepSeek V4 Flash**, Perplexity, Grok, OpenRouter, Kilo, **MiMo**, Ollama
-- 🌐 **전체 채팅방 일괄 처리**: 모든 채팅방 상세 분석/URL 동기화를 한 번에 수행
+- 🤖 **다중 LLM 지원**: GLM, OpenAI, MiniMax, **DeepSeek V4 Flash**, **CommandCode**, **OpenCode Go**, Perplexity, Grok, OpenRouter, Kilo, **MiMo**, Ollama
+- 📤 **전체 채팅방 일괄 업로드**: `upload/` 폴더 내 비슷한 이름의 최신 대화 파일을 자동 매칭해 원클릭 일괄 업로드 (`Ctrl+Shift+O`)
+- 🌐 **전체 채팅방 일괄 처리**: 모든 채팅방 상세 분석(4레인 병렬)/URL 동기화를 한 번에 수행
 - 🔗 **URL 자동 추출**: 상세 분석 HTML에서 공유된 링크를 별도 탭에서 확인
 - 📊 **대시보드**: 채팅방 통계 확인
 - 💾 **수동 백업**: 타임스탬프 전체/채팅방 백업 (Ctrl+B), 진행률·취소 지원
@@ -270,6 +271,12 @@ logs/summarizer_20260201.log
 ## 📝 변경 이력
 
 자세한 수정 내역은 [`CHANGELOG.md`](CHANGELOG.md)를 참고하세요.
+
+### v2.9.26 (2026-12-24) - 전체 채팅방 일괄 업로드 및 OpenCode Go 추가
+- 📤 **전체 채팅방 일괄 업로드 (`도구 → 일괄 업로드...`, `Ctrl+Shift+O`)**: 전체 채팅방을 나열하고 `upload/` 폴더 내 이름이 비슷한 최신 대화 파일을 자동 매칭(한글 자모 유사도 기반)하며, 사용자 확인 및 개별 파일 변경 후 원클릭 일괄 업로드 지원
+- 🚀 **OpenCode Go (`opencode-go`) 추가**: OpenCode Go API (`https://opencode.ai/inference/go/openai/v1/chat/completions`, 기본 모델 `deepseek-v4.1-flash`, `OPENCODE_API_KEY`, 공식 `x-opencode-session` 라우팅 헤더 지원) 연동
+- ⚡ **전체 채팅방 상세 분석(`Ctrl+Shift+G`) 즉시 기동**: 32스레드 병렬 `os.scandir` 비동기 워커(`AllRoomsScanWorker`) + 상태바 실시간 `기동 중` 진행률 표시로 10~16초 UI 멈춤 완전 해소 및 중복 스캔 제거
+- ⚡ **전체/채팅방 백업·취소 고속화**: `os.scandir` 16스레드 병렬 스캔 + 24스레드 병렬 읽기 → 단일 `files_archive.zip` 스트리밍 아카이빙으로 NAS 백업 시간을 35~40분 → 약 1분대로 단축하고 취소 시 즉시 정리 (기존 폴더형 백업 복원 100% 호환)
 
 ### v2.9.25 (2026-12-06) - 병렬 4레인 전면 개방 및 하단 상태바 가림 수정
 - 🚀 **단일 모델 4레인 동시 실행 지원**: 제공자별 동시 호출 상한(`max_concurrency`)을 `2 → 4`로 상향하고 기본 레인을 `4`로 설정

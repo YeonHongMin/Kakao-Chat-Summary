@@ -172,6 +172,11 @@ worker.start()
 
 **재시작 가능한 워커 규칙**: 새 워커를 시작할 때 이전 워커가 `isRunning()`이면 `terminate()`하지 말 것 — NFS 블로킹 I/O는 강제 종료가 안 되고, 참조를 끊으면 실행 중 GC → abort. `_bg_workers`에 보관하고 결과는 seq/identity 검사로 폐기한다 (`_launch_worker`, `_load_rooms` 참고).
 
+### 6.3 상태바 프로그레스 & `ElidedLabel` 규칙 (v2.9.22 / v2.9.25)
+
+- 상태바 내장 진행률 위젯 표시·해제는 반드시 `MainWindow._show_status_progress()` / `_hide_status_progress()` 헬퍼로 일원화한다. `QStatusBar.removeWidget()`은 위젯을 자동 `hide()` 시키므로 복원 시 `self._statusbar_container.show()`가 누락되면 하단 상태바가 영구 숨김된다.
+- 병렬 레인 상태나 긴 폴더 경로처럼 길이가 가변적인 한 줄 텍스트는 우측 프로그레스바·취소 버튼을 밀어내지 않도록 `ElidedLabel`을 사용한다 (자동 `…` 말줄임 + 마우스 오버 전체 툴팁).
+
 ---
 
 ## 7. 에러 처리
@@ -300,7 +305,10 @@ pytest-mock>=3.11.0
 - `test`: 테스트
 - `chore`: 기타
 
-### 10.2 .gitignore 규칙
+### 10.2 .gitignore 및 보안 규칙
+- 개인 대화·백업·로그·API 키(`data/`, `data/detail_summary/`, `data/backup/`, `upload/*.txt`, `logs/`, `.env`, `.env.local`) 및 내부 사설 IP/UNC 네트워크 경로는 절대 Git에 커밋하지 않는다.
+- Windows PowerShell 5.1(`cp949`)에서 직접 실행되는 `.ps1` 런처(`start_background.ps1`)는 인코딩 깨짐 방지를 위해 순수 ASCII 영문으로 유지한다 (v2.9.25).
+
 ```gitignore
 # Data - 구조만 유지, 내용 제외
 data/*
@@ -309,8 +317,15 @@ data/*
 !data/summary/
 data/original/*
 data/summary/*
+data/detail_summary/
+data/backup/
 !data/original/.gitkeep
 !data/summary/.gitkeep
+
+# Logs & Uploads
+logs/
+upload/*.txt
+upload/*.csv
 
 # Environment
 .env

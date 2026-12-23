@@ -81,7 +81,7 @@ data/db/chat_history.db
 
 ## 3. 파일 저장소 구조
 
-### 3.1 디렉터리 구조
+### 3.1 디렉터리 구조 (v2.9.26 기준)
 ```
 data/
 ├── db/                          # SQLite 데이터베이스
@@ -89,40 +89,38 @@ data/
 ├── original/                    # 원본 대화 (파싱된 결과)
 │   ├── .gitkeep
 │   └── <채팅방명>/
-│       ├── <채팅방명>_20240120_full.md
-│       ├── <채팅방명>_20240121_full.md
+│       ├── <채팅방명>_20261220_full.md
 │       └── ...
-├── summary/                     # LLM 요약 결과
-│   ├── .gitkeep
+├── detail_summary/              # LLM 상세 분석 HTML 결과 (v2.9.0+ 주 저장소)
 │   └── <채팅방명>/
-│       ├── <채팅방명>_20240120_summary.md
-│       ├── <채팅방명>_20240121_summary.md
+│       ├── <채팅방명>_20261220_detail.html
 │       └── ...
-└── url/                         # URL 추출 결과
-    └── <채팅방명>/
-        ├── <채팅방명>_urls_recent.md     # 최근 3일
-        ├── <채팅방명>_urls_weekly.md     # 최근 1주
-        └── <채팅방명>_urls_all.md        # 전체
+├── summary/                     # 레거시 마크다운 요약 (v2.9.0 이후 보존 전용)
+│   └── <채팅방명>/
+│       └── <채팅방명>_20240120_summary.md
+├── url/                         # URL 추출 결과
+│   └── <채팅방명>/
+│       ├── <채팅방명>_urls_recent.md     # 최근 3일
+│       ├── <채팅방명>_urls_weekly.md     # 최근 1주
+│       └── <채팅방명>_urls_all.md        # 전체
+└── backup/                      # 전체 및 채팅방 백업 스냅샷 (v2.9.26 아카이브 고속 백업)
+    ├── <YYYYMMDD_HHMMSS>/                # 전체 백업: db/chat_history.db + files_archive.zip
+    └── <YYYYMMDD_HHMMSS>_<채팅방명>/     # 개별 방 백업: files_archive.zip (레거시 폴더 백업도 복원 호환)
 
-output/                                  # CLI 스크립트 (src/manual/) 출력 전용
-├── <채팅방명>_full_summary.md           # Full 상세 요약
-├── <채팅방명>_full_today_summary.md     # Full 오늘 요약
-├── <채팅방명>_simple_summary.md         # Simple 간결 요약
-├── <채팅방명>_<date>_urls.md            # URL 추출 (Full 스크립트)
-└── ...
+upload/                          # 카카오톡 대화 내보내기 파일 업로드 기본 폴더 (일괄 업로드 자동 매칭 대상)
 ```
-
-> **참고**: `data/` 디렉터리는 GUI 앱 전용, `output/` 디렉터리는 CLI 스크립트(`src/manual/`) 전용입니다. CLI 스크립트는 DB/FileStorage를 사용하지 않습니다.
 
 ### 3.2 파일 명명 규칙
 
 | 파일 유형 | 형식 | 예시 |
 |-----------|------|------|
-| 원본 대화 | `<채팅방>_YYYYMMDD_full.md` | `개발팀_20240120_full.md` |
-| 요약 | `<채팅방>_YYYYMMDD_summary.md` | `개발팀_20240120_summary.md` |
+| 원본 대화 | `<채팅방>_YYYYMMDD_full.md` | `개발팀_20261220_full.md` |
+| 상세 분석 HTML | `<채팅방>_YYYYMMDD_detail.html` | `개발팀_20261220_detail.html` |
+| 요약 (레거시) | `<채팅방>_YYYYMMDD_summary.md` | `개발팀_20240120_summary.md` |
 | URL (최근3일) | `<채팅방>_urls_recent.md` | `개발팀_urls_recent.md` |
 | URL (최근1주) | `<채팅방>_urls_weekly.md` | `개발팀_urls_weekly.md` |
 | URL (전체) | `<채팅방>_urls_all.md` | `개발팀_urls_all.md` |
+| 백업 아카이브 | `files_archive.zip` | `data/backup/20261224_012000/files_archive.zip` |
 
 ---
 
@@ -177,17 +175,17 @@ class ParseResult:
     # 예시: 2
 ```
 
-### 5.2 LLM API 응답 구조 (llm_client.py)
+### 5.2 상세 분석 LLM API 응답 구조 (`detail_prompt.call_detail_llm`, v2.9.24+)
 
 **성공 시**:
 ```python
 {
     "success": True,
-    "content": "### 🌟 3줄 요약\n1. ...\n\n### ❓ Q&A...",
+    "content": "<!DOCTYPE html><html>...</html>",  # 다크 테마 래핑 및 후처리·원본 URL 100% 보강 완료 HTML
     "usage": {
-        "prompt_tokens": 1500,
-        "completion_tokens": 800,
-        "total_tokens": 2300
+        "prompt_tokens": 12889,
+        "completion_tokens": 21798,
+        "total_tokens": 34687
     }
 }
 ```
@@ -315,10 +313,11 @@ data/summary/ 스캔
 DB에 요약 저장
 ```
 
-### 7.2 파일-DB 동기화 규칙 (v2.4.0 업데이트)
+### 7.2 파일-DB 동기화 규칙 (v2.9.26 업데이트)
 
 1. **원본 파일이 진실의 원천**: 파일 내용이 DB와 다르면 파일 우선
-2. **파일 크기 기반 요약 무효화**: 재업로드 시 저장 전/후 파일 크기 비교 → 변경된 날짜만 요약 무효화
-3. **데이터 감소 방지 (Safety Check)**: 새 파일의 메시지 수가 기존 파일보다 적으면 덮어쓰지 않음 (Data Loss 방지)
-4. **요약 백업 정책**: 요약 무효화 시 기존 파일을 `.bak`로 백업 (영구 삭제 방지)
-5. **중복 메시지 처리**: 동일한 (날짜, 시간, 발신자, 내용) → 스킵
+2. **메시지 내용 MD5 해시 기반 요약 무효화 (v2.5.1 / v2.9.22)**: `save_daily_original_with_stats()`가 기존 파일을 1회만 읽어 병합 전/후 메시지 본문 MD5 해시와 메시지 증가분(10개 이상)을 비교해 실제 변경된 날짜만 상세 분석 HTML을 무효화하고, 변경 없는 날짜는 NFS 덮어쓰기를 생략
+3. **데이터 감소 방지 (Safety Check)**: 병합 결과가 기존 메시지 수보다 적으면 덮어쓰지 않음 (Data Loss 방지)
+4. **요약 백업 정책**: 상세 분석 무효화 시 기존 `.html` 파일을 `.bak`로 백업 (영구 삭제 방지)
+5. **벌크 중복 방지 DB 저장 (v2.9.22)**: 대상 날짜 범위 1회 `SELECT` + 메모리 `set` 필터링(`NULL` 포함 정합성 보장) + SQLite 벌크 `INSERT OR IGNORE` 단일 트랜잭션
+6. **원본 URL 100% 무손실 보강 (v2.9.24)**: 상세 분석 생성 시와 URL 병렬 동기화 시 모두 원본 `_full.md`를 함께 대조해 누락된 공유 URL을 자동 복구
